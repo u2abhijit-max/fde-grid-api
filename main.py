@@ -130,7 +130,24 @@ def generate_shift_handover_summary(db: Session = Depends(get_db)):
         raise HTTPException(
             status_code=500,
             detail="GEMINI_API_KEY is not configured in Render Environment Variables.",
-@app.delete("/faults/{fault_id}")
+        )
+
+    try:
+        client = genai.Client(api_key=api_key)
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+        )
+        report_text = response.text or "No summary returned by Gemini."
+        return {
+            "summary": report_text,
+            "report": report_text,
+            "total_events": len(records),
+        }
+
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Gemini generation failed: {str(exc)}")
+
 def delete_fault(fault_id: int, db: Session = Depends(get_db)):
     record = db.query(FaultRecord).filter(FaultRecord.id == fault_id).first()
     if not record:
