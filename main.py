@@ -64,8 +64,7 @@ async def upload_faults_csv(file: UploadFile = File(...), db: Session = Depends(
         df.columns = [str(col).strip().lower().replace(" ", "_") for col in df.columns]
 
         # Dynamically inspect FaultRecord columns (excluding auto-increment 'id')
-        valid_columns = {
-            col.name for col in FaultRecord._table_.columns if col.name != "id"
+        valid_columns = set(FaultEvent.model_fields.keys())
         }
 
         inserted_count = 0
@@ -105,14 +104,12 @@ def generate_shift_handover_summary(db: Session = Depends(get_db)):
 
     # Serialize stored fault rows into clean context lines for Gemini
     event_lines = []
-    for rec in records:
-        row_dict = {
-            col.name: getattr(rec, col.name)
-            for col in FaultRecord._table_.columns
-            if col.name != "id"
-        }
-        event_lines.append(str(row_dict))
-
+    field_names = list(FaultEvent.model_fields.keys())
+     event_lines = []
+     for rec in records:
+         row_dict = {name: getattr(rec, name, None) for name in field_names}
+         event_lines.append(str(row_dict))
+         
     prompt = (
         "You are a Senior 400kV EHV Substation Protection & Control Engineer preparing "
         "an official Shift Handover & Root-Cause Analysis Report for the incoming shift engineer.\n\n"
