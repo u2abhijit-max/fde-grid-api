@@ -1,4 +1,4 @@
-astapi[standard]
+fastapi[standard]
 sqlalchemy
 python-multipart
 google-genai
