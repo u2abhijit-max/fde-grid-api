@@ -1,0 +1,7 @@
+astapi[standard]
+sqlalchemy
+python-multipart
+google-genai
+streamlit
+requests
+pandas
