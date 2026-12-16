@@ -29,6 +29,32 @@ def get_db():
         db.close()
 
 
+def _build_fault_breakdown(records: list) -> dict:
+    by_feeder = {}
+    by_zone = {}
+    by_relay = {}
+    by_status = {}
+
+    for rec in records:
+        feeder = getattr(rec, "feeder_name", None) or "Unknown Feeder"
+        zone = getattr(rec, "fault_zone", None) or "Unknown Zone"
+        relay = getattr(rec, "relay_operated", None) or "Unknown Relay"
+        status = getattr(rec, "status", None) or "Unknown Status"
+
+        by_feeder[feeder] = by_feeder.get(feeder, 0) + 1
+        by_zone[zone] = by_zone.get(zone, 0) + 1
+        by_relay[relay] = by_relay.get(relay, 0) + 1
+        by_status[status] = by_status.get(status, 0) + 1
+
+    return {
+        "total_events": len(records),
+        "by_feeder": by_feeder,
+        "by_zone": by_zone,
+        "by_relay": by_relay,
+        "by_status": by_status,
+    }
+
+
 @app.get("/")
 def health_check():
     return {"system": "Grid Fault API", "database": "SQLite", "status": "Online"}
@@ -92,62 +118,5 @@ async def upload_faults_csv(file: UploadFile = File(...), db: Session = Depends(
 
 
 @app.get("/faults/summary")
-@app.post("/faults/summary")
-def generate_shift_handover_summary(db: Session = Depends(get_db)):
-    """ Generates a 400kV control-room shift handover and root-cause engineering report from stored substation fault events using Gemini. """
-    records = db.query(FaultRecord).all()
-    if not records:
-        empty_msg = "No fault events found in the database. Upload a tripping log CSV first."
-        return {"summary": empty_msg, "report": empty_msg, "total_events": 0}
-
-    # Serialize stored fault rows into clean context lines for Gemini
-    field_names = list(FaultEvent.model_fields.keys())
-    event_lines = []
-    for rec in records:
-        row_dict = {name: getattr(rec, name, None) for name in field_names}
-        event_lines.append(str(row_dict))
-
-    prompt = (
-        "You are a Senior 400kV EHV Substation Protection & Control Engineer preparing "
-        "an official Shift Handover & Root-Cause Analysis Report for the incoming shift engineer.\n\n"
-        "Analyze the following recorded substation tripping and protection events:\n"
-        + "\n".join(event_lines)
-        + "\n\nProvide a concise, structured technical handover covering:\n"
-        "1. Executive Shift Summary (total trippings, affected 400kV feeders/buses, severity)\n"
-        "2. Protection & Relay Operation Review (Distance Zone-1/2/3, Differential, Auto-Reclose status)\n"
-        "3. Probable Root Causes & Recurrent Fault Patterns\n"
-        "4. Immediate Action Items & Switchyard Inspection Checklist for Incoming Shift"
-    )
-
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        raise HTTPException(
-            status_code=500,
-            detail="GEMINI_API_KEY is not configured in Render Environment Variables.",
-        )
-
-    try:
-        client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=prompt,
-        )
-        report_text = response.text or "No summary returned by Gemini."
-        return {
-            "summary": report_text,
-            "report": report_text,
-            "total_events": len(records),
-        }
-
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Gemini generation failed: {str(exc)}")
-
-
-@app.delete("/faults/{fault_id}")
-def delete_fault(fault_id: int, db: Session = Depends(get_db)):
-    record = db.query(FaultRecord).filter(FaultRecord.id == fault_id).first()
-    if not record:
-        raise HTTPException(status_code=404, detail="Fault record not found")
-    db.delete(record)
-    db.commit()
-    return {"message": f"Fault ID {fault_id} deleted"}
+def get_faults_summary(db: Session = Depends(get_db)):
+    """ Returns aggregated tripping counts by feeder, protection zone, relay type, a…
