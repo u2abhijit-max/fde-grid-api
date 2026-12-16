@@ -101,7 +101,6 @@ def generate_shift_handover_summary(db: Session = Depends(get_db)):
     if not records:
         empty_msg = "No fault events found in the database. Upload a tripping log CSV first."
         return {"summary": empty_msg, "report": empty_msg, "total_events": 0}
-
     # Serialize stored fault rows into clean context lines for Gemini
     event_lines = []
     field_names = list(FaultEvent.model_fields.keys())
@@ -109,8 +108,8 @@ def generate_shift_handover_summary(db: Session = Depends(get_db)):
      for rec in records:
          row_dict = {name: getattr(rec, name, None) for name in field_names}
          event_lines.append(str(row_dict))
-         
-    prompt = (
+       
+         prompt = (
         "You are a Senior 400kV EHV Substation Protection & Control Engineer preparing "
         "an official Shift Handover & Root-Cause Analysis Report for the incoming shift engineer.\n\n"
         "Analyze the following recorded substation tripping and protection events:\n"
