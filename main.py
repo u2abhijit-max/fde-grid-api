@@ -65,7 +65,7 @@ async def upload_faults_csv(file: UploadFile = File(...), db: Session = Depends(
 
         # Dynamically inspect FaultRecord columns (excluding auto-increment 'id')
         valid_columns = set(FaultEvent.model_fields.keys())
-        }
+      
 
         inserted_count = 0
         for _, row in df.iterrows():
