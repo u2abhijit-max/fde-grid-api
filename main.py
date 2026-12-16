@@ -1,15 +1,17 @@
 import io
 import os
-import pandas as pd
-from fastapi import UploadFile, File
-from google import genai
 from typing import Optional
-from fastapi import FastAPI, Depends, HTTPException
+
+import pandas as pd
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from google import genai
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
-from database import SessionLocal, FaultRecord
+
+from database import FaultRecord, SessionLocal
 
 app = FastAPI(title="400kV Substation Fault API (SQLite)")
+
 
 class FaultEvent(BaseModel):
     feeder_name: str
@@ -18,6 +20,7 @@ class FaultEvent(BaseModel):
     fault_zone: str
     status: str = "Tripped"
 
+
 def get_db():
     db = SessionLocal()
     try:
@@ -25,9 +28,11 @@ def get_db():
     finally:
         db.close()
 
+
 @app.get("/")
 def health_check():
     return {"system": "Grid Fault API", "database": "SQLite", "status": "Online"}
+
 
 @app.get("/faults")
 def get_all_faults(zone: Optional[str] = None, db: Session = Depends(get_db)):
@@ -37,6 +42,7 @@ def get_all_faults(zone: Optional[str] = None, db: Session = Depends(get_db)):
     records = query.all()
     return {"total_events": len(records), "events": records}
 
+
 @app.post("/faults")
 def log_new_fault(event: FaultEvent, db: Session = Depends(get_db)):
     db_record = FaultRecord(**event.model_dump())
@@ -44,15 +50,11 @@ def log_new_fault(event: FaultEvent, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(db_record)
     return {"message": "Fault saved to database", "event": db_record}
-#         (@app.delete("/faults/{fault_id}"))
-# ==============================================================================
+
 
 @app.post("/faults/upload-csv")
 async def upload_faults_csv(file: UploadFile = File(...), db: Session = Depends(get_db)):
-    """
-    Ingests a bulk 400kV substation tripping log (.csv) and stores valid fault
-    records in the SQLite database.
-    """
+    """ Ingests a bulk 400kV substation tripping log (.csv) and stores valid fault records in the SQLite database. """
     if not file.filename.endswith(".csv"):
         raise HTTPException(status_code=400, detail="Only .csv files are supported.")
 
@@ -63,9 +65,8 @@ async def upload_faults_csv(file: UploadFile = File(...), db: Session = Depends(
         # Normalize CSV column headers to match SQLAlchemy snake_case attributes
         df.columns = [str(col).strip().lower().replace(" ", "_") for col in df.columns]
 
-        # Dynamically inspect FaultRecord columns (excluding auto-increment 'id')
+        # Match CSV columns against FaultEvent schema fields
         valid_columns = set(FaultEvent.model_fields.keys())
-      
 
         inserted_count = 0
         for _, row in df.iterrows():
@@ -93,23 +94,20 @@ async def upload_faults_csv(file: UploadFile = File(...), db: Session = Depends(
 @app.get("/faults/summary")
 @app.post("/faults/summary")
 def generate_shift_handover_summary(db: Session = Depends(get_db)):
-    """
-    Generates a 400kV control-room shift handover and root-cause engineering
-    report from stored substation fault events using Gemini.
-    """
+    """ Generates a 400kV control-room shift handover and root-cause engineering report from stored substation fault events using Gemini. """
     records = db.query(FaultRecord).all()
     if not records:
         empty_msg = "No fault events found in the database. Upload a tripping log CSV first."
         return {"summary": empty_msg, "report": empty_msg, "total_events": 0}
+
     # Serialize stored fault rows into clean context lines for Gemini
-    event_lines = []
     field_names = list(FaultEvent.model_fields.keys())
-     event_lines = []
-     for rec in records:
-         row_dict = {name: getattr(rec, name, None) for name in field_names}
-         event_lines.append(str(row_dict))
-       
-         prompt = (
+    event_lines = []
+    for rec in records:
+        row_dict = {name: getattr(rec, name, None) for name in field_names}
+        event_lines.append(str(row_dict))
+
+    prompt = (
         "You are a Senior 400kV EHV Substation Protection & Control Engineer preparing "
         "an official Shift Handover & Root-Cause Analysis Report for the incoming shift engineer.\n\n"
         "Analyze the following recorded substation tripping and protection events:\n"
@@ -144,6 +142,8 @@ def generate_shift_handover_summary(db: Session = Depends(get_db)):
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Gemini generation failed: {str(exc)}")
 
+
+@app.delete("/faults/{fault_id}")
 def delete_fault(fault_id: int, db: Session = Depends(get_db)):
     record = db.query(FaultRecord).filter(FaultRecord.id == fault_id).first()
     if not record:
