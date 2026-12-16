@@ -1,3 +1,4 @@
+[23:15, 12/16/2026] AE UPASANI: ```python
 import io
 import os
 from typing import Optional
@@ -29,6 +30,86 @@ def get_db():
         db.close()
 
 
+@app.get("/")
+def health_check():
+    return {"system": "Grid Fault API", "database": "SQLite", "status": "Online"}
+
+
+@app.get("/faults")
+def get_all_faults(zone: Optional[str]…
+[23:17, 12/16/2026] AE UPASANI: import io
+import os
+from typing import Optional
+
+import pandas as pd
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from google import genai
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from database import FaultRecord, SessionLocal
+
+app = FastAPI(title="400kV Substation Fault API (SQLite)")
+
+
+class FaultEvent(BaseModel):
+    feeder_name: str
+    voltage_kv: int
+    relay_operated: str
+    fault_zone: str
+    status: str = "Tripped"
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+@app.get("/")
+def health_check():
+    return {"system": "Grid Fault API", "database": "SQLite", "status": "Online"}
+
+
+@app.get("/faults")
+def get_all_faults(zone: Optional[str] = None, d…
+[23:34, 12/16/2026] AE UPASANI: import io
+import os
+from typing import Optional
+
+import pandas as pd
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from google import genai
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from database import FaultRecord, SessionLocal
+
+# Initialize FastAPI application
+app = FastAPI(title="400kV Substation Fault API (SQLite)")
+
+
+# Pydantic schema for validating incoming substation fault records
+class FaultEvent(BaseModel):
+    feeder_name: str
+    voltage_kv: int
+    relay_operated: str
+    fault_zone: str
+    status: str = "Tripped"
+
+
+# Database session dependency for per-request SQLite connections
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+# Helper function to aggregate tripping counts for dashboard charts
 def _build_fault_breakdown(records: list) -> dict:
     by_feeder = {}
     by_zone = {}
@@ -55,11 +136,13 @@ def _build_fault_breakdown(records: list) -> dict:
     }
 
 
+# Health check endpoint
 @app.get("/")
 def health_check():
     return {"system": "Grid Fault API", "database": "SQLite", "status": "Online"}
 
 
+# Retrieve all logged fault events, optionally filtered by protection zone
 @app.get("/faults")
 def get_all_faults(zone: Optional[str] = None, db: Session = Depends(get_db)):
     query = db.query(FaultRecord)
@@ -69,6 +152,7 @@ def get_all_faults(zone: Optional[str] = None, db: Session = Depends(get_db)):
     return {"total_events": len(records), "events": records}
 
 
+# Log a single fault event into the SQLite database
 @app.post("/faults")
 def log_new_fault(event: FaultEvent, db: Session = Depends(get_db)):
     db_record = FaultRecord(**event.model_dump())
@@ -78,9 +162,9 @@ def log_new_fault(event: FaultEvent, db: Session = Depends(get_db)):
     return {"message": "Fault saved to database", "event": db_record}
 
 
+# Bulk ingest 400kV substation tripping logs from an uploaded CSV file
 @app.post("/faults/upload-csv")
 async def upload_faults_csv(file: UploadFile = File(...), db: Session = Depends(get_db)):
-    """ Ingests a bulk 400kV substation tripping log (.csv) and stores valid fault records in the SQLite database. """
     if not file.filename.endswith(".csv"):
         raise HTTPException(status_code=400, detail="Only .csv files are supported.")
 
@@ -88,7 +172,7 @@ async def upload_faults_csv(file: UploadFile = File(...), db: Session = Depends(
         contents = await file.read()
         df = pd.read_csv(io.BytesIO(contents))
 
-        # Normalize CSV column headers to match SQLAlchemy snake_case attributes
+        # Normalize CSV column headers to match snake_case schema attributes
         df.columns = [str(col).strip().lower().replace(" ", "_") for col in df.columns]
 
         # Match CSV columns against FaultEvent schema fields
@@ -117,6 +201,90 @@ async def upload_faults_csv(file: UploadFile = File(...), db: Session = Depends(
         raise HTTPException(status_code=500, detail=f"CSV processing error: {str(exc)}")
 
 
+# Return aggregated tripping metrics for Streamlit analytics bar charts
 @app.get("/faults/summary")
 def get_faults_summary(db: Session = Depends(get_db)):
-    """ Returns aggregated tripping counts by feeder, protection zone, relay type, a…
+    records = db.query(FaultRecord).all()
+    return _build_fault_breakdown(records)
+
+
+# Generate an AI Shift Handover & Root-Cause Analysis report using Gemini 2.5 Flash
+@app.post("/faults/summary")
+@app.get("/faults/ai-summary")
+@app.post("/faults/ai-summary")
+@app.get("/faults/handover")
+@app.post("/faults/handover")
+@app.get("/faults/report")
+@app.post("/faults/report")
+@app.get("/ai-summary")
+@app.post("/ai-summary")
+def generate_shift_handover_summary(db: Session = Depends(get_db)):
+    records = db.query(FaultRecord).all()
+    breakdown = _build_fault_breakdown(records)
+
+    if not records:
+        empty_msg = "No fault events found in the database. Upload a tripping log CSV first."
+        return {
+            "summary": empty_msg,
+            "report": empty_msg,
+            "handover_report": empty_msg,
+            "ai_report": empty_msg,
+            "analysis": empty_msg,
+            **breakdown,
+        }
+
+    # Serialize stored fault rows into clean context lines for Gemini
+    field_names = list(FaultEvent.model_fields.keys())
+    event_lines = []
+    for rec in records:
+        row_dict = {name: getattr(rec, name, None) for name in field_names}
+        event_lines.append(str(row_dict))
+
+    prompt = (
+        "You are a Senior 400kV EHV Substation Protection & Control Engineer preparing "
+        "an official Shift Handover & Root-Cause Analysis Report for the incoming shift engineer.\n\n"
+        "Analyze the following recorded substation tripping and protection events:\n"
+        + "\n".join(event_lines)
+        + "\n\nProvide a concise, structured technical handover covering:\n"
+        "1. Executive Shift Summary (total trippings, affected 400kV feeders/buses, severity)\n"
+        "2. Protection & Relay Operation Review (Distance Zone-1/2/3, Differential, Auto-Reclose status)\n"
+        "3. Probable Root Causes & Recurrent Fault Patterns\n"
+        "4. Immediate Action Items & Switchyard Inspection Checklist for Incoming Shift"
+    )
+
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise HTTPException(
+            status_code=500,
+            detail="GEMINI_API_KEY is not configured in Render Environment Variables.",
+        )
+
+    try:
+        client = genai.Client(api_key=api_key)
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+        )
+        report_text = response.text or "No summary returned by Gemini."
+        return {
+            "summary": report_text,
+            "report": report_text,
+            "handover_report": report_text,
+            "ai_report": report_text,
+            "analysis": report_text,
+            **breakdown,
+        }
+
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Gemini generation failed: {str(exc)}")
+
+
+# Delete a single fault record by database ID (kept at bottom after static /faults/* paths)
+@app.delete("/faults/{fault_id}")
+def delete_fault(fault_id: int, db: Session = Depends(get_db)):
+    record = db.query(FaultRecord).filter(FaultRecord.id == fault_id).first()
+    if not record:
+        raise HTTPException(status_code=404, detail="Fault record not found")
+    db.delete(record)
+    db.commit()
+    return {"message": f"Fault ID {fault_id} deleted"}
