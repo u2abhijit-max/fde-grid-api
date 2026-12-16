@@ -3,7 +3,7 @@ import streamlit as st
 import requests
 import pandas as pd
 
-API_URL = "http://127.0.0.1:8000"
+API_URL = "https://fde-grid-api.onrender.com"
 
 st.set_page_config(page_title="400kV Grid Fault AI", layout="wide")
 st.title("⚡ 400kV Substation Fault & AI Shift Handover Dashboard")
