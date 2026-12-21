@@ -1,5 +1,6 @@
 import io
 import os
+import tempfile
 import time
 from contextlib import asynccontextmanager
 from typing import Optional
@@ -12,7 +13,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from database import FaultRecord, SessionLocal
-
+from rag_chunker import load_and_chunk_document
 # Default Dhule 400kV/220kV substation fault records used if sample_faults.csv is missing
 DEFAULT_SAMPLE_FAULTS = [
     {
@@ -187,11 +188,7 @@ def _format_report_markdown(report: ShiftHandoverReport, model_used: str) -> str
 
 
 # Call Gemini with Structured JSON Output, retry on 503/429, and model fallback
-def _generate_structured_report_with_fallback(
-    api_key: str,
-    prompt: str,
-    retries_per_model: int = 2,
-) -> tuple[ShiftHandoverReport, str]:
+def _generate_structured_report_with_fallback( api_key: str, prompt: str, retries_per_model: int = 2, ) -> tuple[ShiftHandoverReport, str]:
     client = genai.Client(api_key=api_key)
     last_error = None
 
@@ -369,6 +366,80 @@ def generate_shift_handover_report(db: Session = Depends(get_db)):
 
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Gemini generation failed after retries: {str(exc)}")
+
+
+# Inspect section-aware chunks generated from the bundled 400kV SOP manual (Day 3 RAG)
+@app.get("/sop/chunks")
+def get_sop_chunks( ansi_code: Optional[str] = None, max_chars: int = 950, overlap_chars: int = 160, ):
+    sop_path = os.path.join(os.path.dirname(os.path.abspath(_file_)), "substation_sop.md")
+    if not os.path.exists(sop_path):
+        raise HTTPException(
+            status_code=404,
+            detail="substation_sop.md not found in the repository root.",
+        )
+
+    try:
+        safe_max_chars = max(250, min(max_chars, 3000))
+        safe_overlap = max(0, min(overlap_chars, safe_max_chars // 2))
+        chunks = load_and_chunk_document(
+            sop_path,
+            max_chars=safe_max_chars,
+            overlap_chars=safe_overlap,
+        )
+
+        if ansi_code:
+            target = ansi_code.strip().upper()
+            chunks = [c for c in chunks if target in c.ansi_codes]
+
+        return {
+            "source_file": "substation_sop.md",
+            "chunk_config": {"max_chars": safe_max_chars, "overlap_chars": safe_overlap},
+            "filter_ansi_code": ansi_code,
+            "total_chunks": len(chunks),
+            "chunks": [chunk.to_dict() for chunk in chunks],
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"SOP chunking failed: {str(exc)}")
+
+
+# Preview chunking on any uploaded .md, .txt, or .pdf relay manual without overwriting storage
+@app.post("/sop/ingest-preview")
+async def preview_uploaded_sop_chunks( file: UploadFile = File(...), max_chars: int = 950, overlap_chars: int = 160, ):
+    filename = file.filename or "uploaded_sop.txt"
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in (".md", ".markdown", ".txt", ".pdf"):
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported file type. Upload a .md, .txt, or .pdf manual.",
+        )
+
+    tmp_path = None
+    try:
+        safe_max_chars = max(250, min(max_chars, 3000))
+        safe_overlap = max(0, min(overlap_chars, safe_max_chars // 2))
+
+        contents = await file.read()
+        with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp_file:
+            tmp_file.write(contents)
+            tmp_path = tmp_file.name
+
+        chunks = load_and_chunk_document(
+            tmp_path,
+            max_chars=safe_max_chars,
+            overlap_chars=safe_overlap,
+            source_label=filename,
+        )
+        return {
+            "source_file": filename,
+            "chunk_config": {"max_chars": safe_max_chars, "overlap_chars": safe_overlap},
+            "total_chunks": len(chunks),
+            "chunks": [chunk.to_dict() for chunk in chunks],
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Document ingestion error: {str(exc)}")
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.remove(tmp_path)
 
 
 # Delete a single fault record by database ID (kept at bottom after static /faults/* paths)
