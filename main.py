@@ -1,5 +1,6 @@
 import io
 import os
+import time
 from contextlib import asynccontextmanager
 from typing import Optional
 
@@ -50,6 +51,9 @@ DEFAULT_SAMPLE_FAULTS = [
     },
 ]
 
+# Ordered Gemini models: primary model first, lightweight fallback second
+GEMINI_MODEL_FALLBACKS = ("gemini-2.5-flash", "gemini-2.5-flash-lite")
+
 
 # Pydantic schema for validating incoming substation fault records
 class FaultEvent(BaseModel):
@@ -85,7 +89,6 @@ def seed_sample_faults_if_empty() -> None:
                     db.add(FaultRecord(**record_data))
                     inserted += 1
 
-        # Fallback to built-in sample events if CSV was absent or yielded no valid rows
         if inserted == 0:
             for sample in DEFAULT_SAMPLE_FAULTS:
                 db.add(FaultRecord(**sample))
@@ -148,6 +151,40 @@ def _build_fault_breakdown(records: list) -> dict:
     }
 
 
+# Call Gemini with automatic retry on transient 503/429 errors and model fallback
+def _generate_report_with_fallback(api_key: str, prompt: str, retries_per_model: int = 2) -> tuple[str, str]:
+    client = genai.Client(api_key=api_key)
+    last_error = None
+
+    for model_name in GEMINI_MODEL_FALLBACKS:
+        for attempt in range(1, retries_per_model + 1):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                )
+                report_text = response.text or "No summary returned by Gemini."
+                return report_text, model_name
+            except Exception as exc:
+                last_error = exc
+                err_msg = str(exc).upper()
+                is_transient = any(
+                    code in err_msg
+                    for code in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "OVERLOADED", "TIMEOUT")
+                )
+                if not is_transient:
+                    raise
+
+                wait_seconds = 1.5 * attempt
+                print(
+                    f"[gemini-retry] {model_name} attempt {attempt}/{retries_per_model} "
+                    f"hit transient error; retrying in {wait_seconds}s..."
+                )
+                time.sleep(wait_seconds)
+
+    raise RuntimeError(f"All Gemini models failed after retries: {last_error}")
+
+
 # Health check endpoint
 @app.get("/")
 def health_check():
@@ -195,7 +232,6 @@ async def upload_faults_csv(file: UploadFile = File(...), db: Session = Depends(
             record_data = {}
             for col_name, value in row.items():
                 if col_name in valid_columns and pd.notna(value):
-                    # Convert numpy scalar types to native Python types for SQLAlchemy
                     record_data[col_name] = value.item() if hasattr(value, "item") else value
 
             if record_data:
@@ -220,17 +256,13 @@ def get_faults_summary(db: Session = Depends(get_db)):
     return _build_fault_breakdown(records)
 
 
-# Generate an AI Shift Handover & Root-Cause Analysis report using Gemini 2.5 Flash
+# Generate an AI Shift Handover & Root-Cause Analysis report using Gemini
 @app.get("/faults/ai-report")
 @app.post("/faults/ai-report")
-@app.post("/faults/summary")
-@app.get("/faults/ai-summary")
-@app.post("/faults/ai-summary")
-@app.get("/faults/handover")
-@app.post("/faults/handover")
 @app.get("/faults/report")
 @app.post("/faults/report")
-def generate_shift_handover_summary(db: Session = Depends(get_db)):
+@app.post("/faults/summary")
+def generate_shift_handover_report(db: Session = Depends(get_db)):
     records = db.query(FaultRecord).all()
     breakdown = _build_fault_breakdown(records)
 
@@ -240,10 +272,10 @@ def generate_shift_handover_summary(db: Session = Depends(get_db)):
             "shift_handover_report": empty_msg,
             "summary": empty_msg,
             "report": empty_msg,
+            "model_used": None,
             **breakdown,
         }
 
-    # Serialize stored fault rows into clean context lines for Gemini
     field_names = list(FaultEvent.model_fields.keys())
     event_lines = []
     for rec in records:
@@ -256,8 +288,8 @@ def generate_shift_handover_summary(db: Session = Depends(get_db)):
         "Analyze the following recorded substation tripping and protection events:\n"
         + "\n".join(event_lines)
         + "\n\nProvide a concise, structured technical handover covering:\n"
-        "1. Executive Shift Summary (total trippings, affected 400kV feeders/buses, severity)\n"
-        "2. Protection & Relay Operation Review (Distance Zone-1/2/3, Differential, Auto-Reclose status)\n"
+        "1. Executive Shift Summary (total trippings, affected 400kV/220kV feeders, severity)\n"
+        "2. Protection & Relay Operation Review (Distance Zone-1/2, Differential 87T, Overcurrent, Auto-Reclose status)\n"
         "3. Probable Root Causes & Recurrent Fault Patterns\n"
         "4. Immediate Action Items & Switchyard Inspection Checklist for Incoming Shift"
     )
@@ -270,21 +302,17 @@ def generate_shift_handover_summary(db: Session = Depends(get_db)):
         )
 
     try:
-        client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=prompt,
-        )
-        report_text = response.text or "No summary returned by Gemini."
+        report_text, model_used = _generate_report_with_fallback(api_key=api_key, prompt=prompt)
         return {
             "shift_handover_report": report_text,
             "summary": report_text,
             "report": report_text,
+            "model_used": model_used,
             **breakdown,
         }
 
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Gemini generation failed: {str(exc)}")
+        raise HTTPException(status_code=503, detail=f"Gemini generation failed after retries: {str(exc)}")
 
 
 # Delete a single fault record by database ID (kept at bottom after static /faults/* paths)
