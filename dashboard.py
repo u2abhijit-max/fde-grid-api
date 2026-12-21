@@ -72,6 +72,115 @@ def api_post(base_url: str, path: str, json_body: dict = None, files: dict = Non
 
 
 # ==============================================================================
+# SIDEBAR: BACKEND CONNECTION, VECTOR INDEX STATUS & BULK CSV UPLOAD
+# ==============================================================================
+with st.sidebar:
+    st.markdown("## ⚡ 400kV Control Room")
+    st.caption("FDE Production AI Platform — Dhule EHV Substation")
+
+    api_url = st.text_input(
+        "FastAPI Backend URL",
+        value=DEFAULT_API_URL,
+        help="Your live Render FastAPI service base URL (without trailing slash).",
+    ).strip()
+
+    # Check live backend health & SOP vector index status
+    backend_online = False
+    try:
+        health = api_get(api_url, "/", timeout=30)
+        backend_online = True
+        version_str = health.get("version", "unknown")
+        st.success(f"Backend Online • v{version_str}")
+
+        sop_idx = health.get("sop_index") or {}
+        if sop_idx.get("vector_search_active"):
+            st.info(
+                f"Vector Index Ready: {sop_idx.get('total_chunks', 0)} SOP chunks "
+                f"({sop_idx.get('embedding_model')}, {sop_idx.get('embedding_dim')}d)"
+            )
+        elif sop_idx.get("indexed"):
+            st.warning(
+                f"Lexical Fallback Active: {sop_idx.get('total_chunks', 0)} SOP chunks "
+                f"(embeddings unavailable)"
+            )
+        else:
+            st.warning("SOP Index not initialized yet.")
+    except Exception as exc:
+        st.error(f"Backend unreachable (may be waking up): {exc}")
+
+    st.divider()
+    st.subheader("Bulk Tripping Log Upload")
+    uploaded_csv = st.file_uploader("Upload substation CSV log", type=["csv"])
+    if uploaded_csv is not None:
+        if st.button("Upload CSV to SQLite", type="primary", use_container_width=True):
+            with st.spinner("Uploading and normalizing tripping records..."):
+                try:
+                    upload_res = api_post(
+                        api_url,
+                        "/faults/upload-csv",
+                        files={
+                            "file": (
+                                uploaded_csv.name,
+                                uploaded_csv.getvalue(),
+                                "text/csv",
+                            )
+                        },
+                        timeout=60,
+                    )
+                    st.success(upload_res.get("message", "CSV uploaded successfully."))
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"CSV upload failed: {exc}")
+
+
+# ==============================================================================
+# FETCH LIVE TELEMETRY & RENDER HEADER + KPI METRICS
+# ==============================================================================
+faults_list = []
+summary_data = {}
+
+if backend_online:
+    try:
+        raw_faults = api_get(api_url, "/faults", timeout=45)
+        faults_list = raw_faults if isinstance(raw_faults, list) else []
+        raw_summary = api_get(api_url, "/faults/summary", timeout=45)
+        summary_data = raw_summary if isinstance(raw_summary, dict) else {}
+    except Exception as exc:
+        st.warning(f"Could not fetch live fault telemetry: {exc}")
+
+df_faults = pd.DataFrame(faults_list) if faults_list else pd.DataFrame()
+
+st.title("⚡ 400kV/220kV Substation Fault Analytics, SOP RAG & AI Copilot")
+st.caption(
+    "End-to-end FDE control-room platform combining live SQLite telemetry, "
+    "SOP vector RAG, multi-tool function calling, prompt guardrails & automated evals."
+)
+
+# Deterministic KPI cards computed directly from SQLite records
+total_events = int(summary_data.get("total_events", len(faults_list)))
+locked_out_count = sum(
+    1 for f in faults_list if "lock" in str(f.get("status", "")).lower()
+)
+critical_relay_count = sum(
+    1
+    for f in faults_list
+    if any(
+        code in f"{f.get('zone', '')} {f.get('relay', '')}".upper()
+        for code in ("87T", "87B", "50BF", "LBB")
+    )
+)
+affected_feeders_count = len(
+    {str(f.get("feeder", "")).strip() for f in faults_list if str(f.get("feeder", "")).strip()}
+)
+
+kpi1, kpi2, kpi3, kpi4 = st.columns(4)
+kpi1.metric("Total Tripping Events", total_events)
+kpi2.metric("Locked-Out Bays / ICTs", locked_out_count)
+kpi3.metric("Critical 87T / 87B / 50BF", critical_relay_count)
+kpi4.metric("Affected Feeders & ICTs", affected_feeders_count)
+
+
+# ==============================================================================
 # 5-TAB OPERATIONS WORKSPACE
 # ==============================================================================
 tab_telemetry, tab_handover, tab_rag, tab_copilot, tab_evals = st.tabs(
