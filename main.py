@@ -18,7 +18,7 @@ from database import FaultRecord, SessionLocal
 from rag_chunker import load_and_chunk_document
 
 # Resolve the absolute directory containing main.py once at startup
-BASE_DIR = os.path.dirname(os.path.abspath(_file_))
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # Default Dhule 400kV/220kV substation fault records used if sample_faults.csv is missing
 DEFAULT_SAMPLE_FAULTS = [
