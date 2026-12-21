@@ -29,7 +29,12 @@ from sqlalchemy import Column, Float, Integer, String, create_engine
 from sqlalchemy.orm import Session, declarative_base, sessionmaker
 
 from rag_chunker import chunk_sop_text, load_and_chunk_document
-from rag_engine import answer_sop_query, get_index_status, rebuild_sop_index
+from rag_engine import (
+    answer_sop_query,
+    get_index_status,
+    rebuild_sop_index,
+    retrieve_sop_context_for_faults,
+)
 
 # ==============================================================================
 # CONFIGURATION & DATABASE SETUP
@@ -87,14 +92,16 @@ class FaultEvent(BaseModel):
 
 
 class ShiftHandoverReport(BaseModel):
-    """Schema-enforced structured Gemini output for control-room shift handovers."""
+    """Schema-enforced structured Gemini output for SOP-grounded control-room shift handovers."""
 
     shift_severity: Literal["LOW", "MODERATE", "HIGH", "CRITICAL"]
     executive_summary: str
+    safety_alerts: list[str]
     critical_feeders: list[str]
     relay_operation_review: list[str]
     probable_root_causes: list[str]
     action_checklist: list[str]
+    sop_citations: list[str]
 
 
 class SOPQueryRequest(BaseModel):
@@ -255,7 +262,7 @@ async def lifespan(application: FastAPI):
 app = FastAPI(
     title="400kV EHV Substation Fault Analytics & RAG API",
     description="Production FDE API for substation fault telemetry, structured AI handovers, and grounded SOP RAG.",
-    version="4.0.0",
+    version="5.0.0",
     lifespan=lifespan,
 )
 
@@ -294,19 +301,33 @@ def _serialize_fault(rec: FaultRecord) -> dict:
 
 
 def _format_handover_markdown(report: ShiftHandoverReport) -> str:
-    """Render a validated ShiftHandoverReport object into readable Markdown."""
+    """Render a validated SOP-grounded ShiftHandoverReport object into readable Markdown."""
     sections = [
         f"### Shift Severity: {report.shift_severity}",
         f"#### Executive Summary\n{report.executive_summary}",
-        "#### Critical Feeders & Equipment\n"
-        + "\n".join(f"- {item}" for item in report.critical_feeders),
-        "#### Relay Operation Review\n"
-        + "\n".join(f"- {item}" for item in report.relay_operation_review),
-        "#### Probable Root Causes\n"
-        + "\n".join(f"- {item}" for item in report.probable_root_causes),
-        "#### Action Checklist for Incoming Shift\n"
-        + "\n".join(f"- [ ] {item}" for item in report.action_checklist),
     ]
+    if report.safety_alerts:
+        sections.append(
+            "#### Critical Safety & Charging Alerts\n"
+            + "\n".join(f"- **ALERT:** {item}" for item in report.safety_alerts)
+        )
+    sections.extend(
+        [
+            "#### Critical Feeders & Equipment\n"
+            + "\n".join(f"- {item}" for item in report.critical_feeders),
+            "#### Relay Operation Review (SOP Cross-Referenced)\n"
+            + "\n".join(f"- {item}" for item in report.relay_operation_review),
+            "#### Probable Root Causes\n"
+            + "\n".join(f"- {item}" for item in report.probable_root_causes),
+            "#### Action & P&T Testing Checklist for Incoming Shift\n"
+            + "\n".join(f"- [ ] {item}" for item in report.action_checklist),
+        ]
+    )
+    if report.sop_citations:
+        sections.append(
+            "#### SOP Sections Referenced\n"
+            + ", ".join(f"`[{sec}]`" for sec in report.sop_citations)
+        )
     return "\n\n".join(sections)
 
 
@@ -392,9 +413,12 @@ def get_faults_summary(db: Session = Depends(get_db)):
 @app.post("/faults/ai-report")
 def generate_ai_shift_report(db: Session = Depends(get_db)):
     """
-    Generate a schema-validated 400kV/220kV Shift Handover Report via Gemini
-    with automatic transient retry and model fallback.
+    Day 5 Telemetry + RAG Shift Handover:
+    Cross-references live SQLite substation fault events against retrieved SOP
+    procedures (`substation_sop.md`) and generates a schema-validated,
+    citation-grounded Shift Handover Report with retry & model fallback.
     """
+    started_at = time.perf_counter()
     records = db.query(FaultRecord).all()
     if not records:
         empty_msg = "No fault events found in the database. Upload a tripping log CSV first."
@@ -408,23 +432,57 @@ def generate_ai_shift_report(db: Session = Depends(get_db)):
         )
 
     serialized_events = [_serialize_fault(rec) for rec in records]
+
+    # Retrieve relevant SOP excerpts for all active shift fault patterns (graceful fallback)
+    sop_chunks: list[dict] = []
+    retrieval_mode = "unavailable"
+    if os.path.exists(SOP_FILE_PATH):
+        try:
+            sop_chunks, retrieval_mode = retrieve_sop_context_for_faults(
+                fault_events=serialized_events,
+                sop_path=SOP_FILE_PATH,
+                top_k_per_fault=2,
+                max_total_chunks=6,
+                api_key=api_key,
+            )
+        except Exception as exc:
+            print(f"[ai-report] SOP retrieval degraded gracefully: {exc}")
+
+    if sop_chunks:
+        sop_context_blocks = [
+            f"--- SOP [{ch['section_id']} | {ch['chunk_id']}] "
+            f"(Matched: {', '.join(ch.get('matched_feeders', []))}) ---\n{ch['content']}"
+            for ch in sop_chunks
+        ]
+        sop_section_text = "\n\n".join(sop_context_blocks)
+    else:
+        sop_section_text = "No bundled SOP manual excerpts were available for this request."
+
     prompt = (
         "You are a Senior 400kV EHV Substation Protection & Control Engineer preparing "
-        "an official Shift Handover & Root-Cause Analysis Report.\n\n"
-        "Analyze ONLY the recorded substation tripping events below:\n"
+        "an official, SOP-grounded Shift Handover & Root-Cause Analysis Report.\n\n"
+        "LIVE SUBSTATION FAULT EVENTS:\n"
         + "\n".join(str(ev) for ev in serialized_events)
-        + "\n\nRules:\n"
-        "- Classify shift_severity as CRITICAL if any Differential (87T/87B), Breaker Failure, "
-        "or equipment lockout occurred; HIGH for Zone-2/Zone-3 or repeated trips on the same feeder.\n"
-        "- Never invent measurements or relay settings not present in the data.\n"
-        "- Provide concrete switchyard inspection and relay review items in action_checklist."
+        + "\n\nRETRIEVED SUBSTATION SOP PROCEDURES:\n"
+        + sop_section_text
+        + "\n\nMANDATORY ENGINEERING & GROUNDING RULES:\n"
+        "1. Classify shift_severity strictly according to [SOP-5.2] (CRITICAL if any 87T/87B, "
+        "50BF/LBB, or major equipment lockout occurred; HIGH for Zone-2/Zone-3 or repeated trips).\n"
+        "2. Populate safety_alerts with every critical NO-CHARGING rule, bus-isolation rule, "
+        "PTW/LOTO check, or SLDC clearance requirement triggered by the active faults, citing [SOP-X.Y].\n"
+        "3. In relay_operation_review and action_checklist, cross-reference each tripped feeder/ICT "
+        "against the retrieved SOPs (e.g., DGA, IR/PI, TTR, SFRA for 87T [SOP-3.1]; carrier/PLCC and "
+        "remote-end check for Zone-2 [SOP-2.2]; DR download and patrolling for Zone-1/AR [SOP-2.1]).\n"
+        "4. Include inline bracket citations like [SOP-3.1] and list all unique SOP section IDs "
+        "you actually used inside sop_citations (e.g., ['SOP-2.1', 'SOP-2.2', 'SOP-3.1', 'SOP-5.2']).\n"
+        "5. Never invent measurements, relay pickup settings, or SOP section IDs not present above."
     )
 
     client = genai.Client(api_key=api_key)
     config = types.GenerateContentConfig(
         response_mime_type="application/json",
         response_schema=ShiftHandoverReport,
-        temperature=0.2,
+        temperature=0.15,
     )
 
     last_error = None
@@ -440,9 +498,24 @@ def generate_ai_shift_report(db: Session = Depends(get_db)):
                     raise RuntimeError("Empty JSON response returned by Gemini.")
                 parsed = ShiftHandoverReport.model_validate_json(response.text)
                 formatted_md = _format_handover_markdown(parsed)
+                elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 1)
                 return {
                     "model_used": model_name,
+                    "rag_enabled": len(sop_chunks) > 0,
+                    "retrieval_mode": retrieval_mode,
+                    "latency_ms": elapsed_ms,
                     "total_events": len(records),
+                    "sop_citations": parsed.sop_citations,
+                    "sop_sources_used": [
+                        {
+                            "chunk_id": ch["chunk_id"],
+                            "section_id": ch["section_id"],
+                            "section_title": ch["section_title"],
+                            "score": ch["score"],
+                            "matched_feeders": ch.get("matched_feeders", []),
+                        }
+                        for ch in sop_chunks
+                    ],
                     "structured_report": parsed.model_dump(),
                     "report": formatted_md,
                     "summary": formatted_md,
@@ -459,6 +532,47 @@ def generate_ai_shift_report(db: Session = Depends(get_db)):
                 time.sleep(1.5 * attempt)
 
     raise HTTPException(status_code=503, detail=f"All Gemini models unavailable: {last_error}")
+
+
+@app.get("/faults/{fault_id}/sop-guidance")
+def get_fault_sop_guidance(
+    fault_id: int,
+    top_k: int = Query(default=3, ge=1, le=6),
+    db: Session = Depends(get_db),
+):
+    """
+    Day 5 Single-Fault Diagnostic Endpoint:
+    Reads a live fault record from SQLite and retrieves exact, cited SOP response
+    and relay-testing steps for that specific event.
+    """
+    record = db.query(FaultRecord).filter(FaultRecord.id == fault_id).first()
+    if not record:
+        raise HTTPException(status_code=404, detail=f"Fault ID {fault_id} not found.")
+    if not os.path.exists(SOP_FILE_PATH):
+        raise HTTPException(status_code=404, detail="substation_sop.md not found in repo.")
+
+    fault_data = _serialize_fault(record)
+    diagnostic_question = (
+        f"What are the mandatory immediate control-room actions, safety/charging rules, "
+        f"and P&T relay testing procedures for this live substation fault: "
+        f"Feeder='{fault_data['feeder']}', Zone='{fault_data['zone']}', "
+        f"Relay='{fault_data['relay']}', Status='{fault_data['status']}', "
+        f"FaultType='{fault_data['fault_type']}', DistanceKm={fault_data['fault_distance_km']}, "
+        f"Remarks='{fault_data['remarks'] or ''}'?"
+    )
+
+    try:
+        guidance = answer_sop_query(
+            question=diagnostic_question,
+            sop_path=SOP_FILE_PATH,
+            top_k=top_k,
+        )
+        return {
+            "fault": fault_data,
+            "sop_guidance": guidance,
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Fault SOP guidance failed: {str(exc)}")
 
 
 @app.delete("/faults/{fault_id}")
