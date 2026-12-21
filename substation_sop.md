@@ -1,337 +1,143 @@
-"""
-Section-Aware Document Ingestion & Chunking Pipeline (Day 3 — Production RAG)
+400kV/220kV EHV Substation Protection & Fault Response SOP Manual
 
-Splits 400kV/220kV substation SOP manuals (Markdown, plain text, or optional PDF)
-along semantic heading boundaries first, then applies overlapping sliding-window
-sub-chunking only when an individual section exceeds max_chars.
+Document ID: EHV-SOP-400-01
 
-Every produced chunk carries deterministic citation metadata:
-- chunk_id       (e.g., "SOP-3.1-C01")
-- source_file    (filename for grounded citations)
-- category       (parent section title)
-- section_id     (e.g., "SOP-3.1")
-- section_title  (full heading title)
-- ansi_codes     (detected relay protection codes such as 21, 50/51, 87T, 79, 50BF)
-- voltage_levels (detected EHV/HV levels such as 400kV, 220kV)
-- char_count & token_estimate
-"""
+Revision: 2.0 (Operational Reference — Dhule 400kV/220kV Substation)
 
-from __future__ import annotations
+Scope: Control-room shift engineers, protection & testing (P&T) teams, and maintenance crews handling 400kV/220kV feeders, busbars, and Inter-Connecting Transformers (ICTs).
 
-import json
-import os
-import re
-from dataclasses import asdict, dataclass
-from typing import Optional
+1. General Control-Room & Safety Protocols
 
-# Regex patterns for Markdown headings, numbered categories, and SOP section IDs
-MD_HEADING_PATTERN = re.compile(r"^(#{1,3})\s+(.+?)\s{0,5}$")
-PLAIN_CATEGORY_PATTERN = re.compile(r"^\d+\.\s+[A-Z][^.\n]{3,85}$")
-SOP_ID_PATTERN = re.compile(r"^(SOP-\d+(?:\.\d+){0,3})\b[:\s\-—]{0,4}(.*)$", re.IGNORECASE)
-PLAIN_SOP_HEADING_PATTERN = re.compile(r"^(SOP-\d+(?:\.\d+){0,3})\s{0,3}[:\-—]\s{0,3}(.+)$", re.IGNORECASE)
+SOP-1.1: Pre-Inspection Safety, Permit-to-Work (PTW) & Coordination
 
-# Extract standard ANSI protection codes without matching unrelated numbers (dates, distances)
-ANSI_CODE_PATTERN = re.compile(
-    r"(?:\b(?:50/51N?|50BF|51N|67N|87T|87B|87L)\b"
-    r"|\((21|50|51|63|64|79|86|95)\)"
-    r"|\b(?:Relay|ANSI)\s+(21|50|51|63|64|79|86)\b)"
-)
+All post-fault physical switchyard inspections and relay testing activities must comply with standard EHV electrical safety rules before personnel enter live bay premises.
 
-# Extract substation nominal voltage classes
-VOLTAGE_PATTERN = re.compile(r"\b(400|220|132|66|33|11)\s{0,2}kV\b", re.IGNORECASE)
+Do not approach tripped equipment or perform bushing/CT/CVT visual checks from unsafe clearance distances until the associated bay isolators are physically opened and verified, or Permit-to-Work (PTW) with Lockout-Tagout (LOTO) and earthing is issued as applicable.
 
+Immediately inform the Regional/State Load Despatch Centre (SLDC) before manual trial charging, opening bus couplers, or isolating any 400kV/220kV transmission line or ICT.
 
-@dataclass
-class SOPChunk:
-    """Single retrievable document chunk with grounded citation metadata."""
+Record all relay target flags, LED indications, annunciator window messages, and exact GPS-synchronized event timestamps in the control-room tripping log prior to resetting any relay flag or annunciator.
 
-    chunk_id: str
-    source_file: str
-    category: str
-    section_id: str
-    section_title: str
-    part_index: int
-    total_parts: int
-    ansi_codes: list[str]
-    voltage_levels: list[str]
-    char_count: int
-    token_estimate: int
-    content: str
+Confirm SF6 breaker gas pressure gauges and DC supply battery voltage (110V DC / 220V DC) for the affected bay immediately after a trip event.
 
-    def to_dict(self) -> dict:
-        """Serialize chunk metadata and text into a JSON-compatible dictionary."""
-        return asdict(self)
+2. Transmission Line Protection Procedures
 
+SOP-2.1: Distance Protection (21) — Zone-1 Trip & Auto-Reclose (79)
 
-def extract_ansi_codes(text: str) -> list[str]:
-    """Extract sorted unique ANSI relay protection codes mentioned in text."""
-    found: set[str] = set()
-    for match in ANSI_CODE_PATTERN.finditer(text):
-        code = match.group(1) or match.group(2) or match.group(0).strip()
-        found.add(code.upper())
-    return sorted(found)
+Distance Protection Relay (21) Zone-1 provides high-speed instantaneous clearance (typically 20–40 ms) covering approximately 80% of the protected transmission line impedance.
 
+Single-Phase Successful Auto-Reclose (79):
 
-def extract_voltage_levels(text: str) -> list[str]:
-    """Extract sorted unique voltage levels normalized as '<value>kV'."""
-    return sorted({f"{match.group(1)}kV" for match in VOLTAGE_PATTERN.finditer(text)})
+If a transient single-line-to-ground fault clears via successful Auto-Reclose (79) (typical dead time 1.0 s on 400kV lines), record the phase, fault distance locator reading, fault current magnitude, and relay zone flag.
 
+Keep the line under heightened control-room monitoring for 24 hours. Report the successful AR event to SLDC during routine logging.
 
-def read_document_text(file_path: str) -> str:
-    """
-    Read raw text from a .md, .txt, or .pdf file.
-    Uses stdlib file I/O for text/Markdown and optional pypdf for PDFs.
-    """
-    if not os.path.exists(file_path):
-        raise FileNotFoundError(f"SOP document not found: {file_path}")
+Schedule corridor patrolling near the computed fault distance location (tower span +/- 2 km) during daylight hours to check for bird droppings, flashover marks, kite strings, or tree/crop clearance issues.
 
-    ext = os.path.splitext(file_path)[1].lower()
+Unsuccessful Auto-Reclose / Three-Phase Lockout:
 
-    if ext in (".md", ".markdown", ".txt"):
-        with open(file_path, "r", encoding="utf-8", errors="replace") as handle:
-            return handle.read()
+Do not attempt repeated manual trial charging beyond utility-approved limits (normally zero manual trial after a confirmed 3-phase fault or after an unsuccessful AR on permanent fault without SLDC approval).
 
-    if ext == ".pdf":
-        try:
-            from pypdf import PdfReader  # Optional dependency for PDF manuals
-        except ImportError as exc:
-            raise RuntimeError(
-                "PDF ingestion requires the 'pypdf' package. "
-                "Install it with `pip install pypdf` or upload a .md / .txt file."
-            ) from exc
+Download Disturbance Recorder (DR) COMTRADE files and Event Logger (EL) records before attempting breaker re-closure.
 
-        reader = PdfReader(file_path)
-        pages_text: list[str] = []
-        for idx, page in enumerate(reader.pages, start=1):
-            page_content = (page.extract_text() or "").strip()
-            if page_content:
-                pages_text.append(f"\n<!-- Page {idx} -->\n{page_content}")
-        return "\n".join(pages_text)
+Inspect line isolator jaws, surge arresters (LA surge counter reading), capacitive voltage transformers (CVT), and jumper connections in the switchyard.
 
-    raise ValueError(f"Unsupported file format '{ext}'. Use .md, .txt, or .pdf.")
+SOP-2.2: Distance Protection (21) — Zone-2 & Zone-3 Delayed Trips
 
+Zone-2 protection typically covers 120% of the protected line impedance with a delayed operating time (~300–400 ms), serving as remote backup for the far-end busbar and adjacent line start. Zone-3 operates with longer delay (~1.0–1.5 s) as wide-area remote backup.
 
-def _parse_section_heading(heading_text: str, fallback_num: int) -> tuple[str, str]:
-    """Split a heading like 'SOP-3.1: Transformer Differential' into (id, title)."""
-    clean_heading = heading_text.strip()
-    sop_match = SOP_ID_PATTERN.match(clean_heading)
-    if sop_match:
-        sec_id = sop_match.group(1).upper()
-        title = sop_match.group(2).strip() or clean_heading
-        return sec_id, title
-    return f"SEC-{fallback_num:02d}", clean_heading
+Verify whether carrier/PLCC/OPGW permissive intertripping (PUTT/POTT/DEF) failed to accelerate tripping during a Zone-2 fault near the far-end substation.
 
+Coordinate immediately with the remote-end 400kV/220kV substation control room to compare relay zone flags, DR waveforms, and carrier send/receive logs.
 
-def _split_into_sections(raw_text: str) -> list[dict]:
-    """
-    Parse raw document text into logical sections using Markdown headings (#, ##, ###)
-    or plain-text SOP lines (e.g., 'SOP-2.1: ...').
+Check whether a persistent Zone-2 trip represents a bus fault or non-clearing feeder fault at the adjacent station before authorizing trial charging.
 
-    Header-only parent headings are stored as `category` context rather than
-    producing empty chunks.
-    """
-    sections: list[dict] = []
-    current_category = "General Reference"
-    current_id = "DOC-00"
-    current_title = "Document Overview"
-    buffer_lines: list[str] = []
-    fallback_counter = 1
+Escalate recurring Zone-2 trippings on the same feeder (for example, repeated trips on a 400kV Dhule-Bableshwar corridor within 24 hours) to the Protection & Testing (P&T) division to audit zone reach settings, CVT secondary voltages, and carrier health.
 
-    def flush_buffer() -> None:
-        nonlocal fallback_counter
-        body = "\n".join(buffer_lines).strip()
-        # Strip horizontal rule dividers and HTML page comments when checking emptiness
-        meaningful_body = re.sub(r"(?m)^\s*---+\s*$", "", body)
-        meaningful_body = re.sub(r"<!--.*?-->", "", meaningful_body, flags=re.DOTALL).strip()
-        if len(meaningful_body) >= 30:
-            sections.append(
-                {
-                    "category": current_category,
-                    "section_id": current_id,
-                    "section_title": current_title,
-                    "content": meaningful_body,
-                }
-            )
-            fallback_counter += 1
-        buffer_lines.clear()
+SOP-2.3: Backup Overcurrent & Earth Fault Protection (50/51, 50N/51N, 67N)
 
-    for line in raw_text.splitlines():
-        clean_line = line.strip()
-        md_match = MD_HEADING_PATTERN.match(line)
-        plain_sop_match = PLAIN_SOP_HEADING_PATTERN.match(clean_line)
-        plain_cat_match = PLAIN_CATEGORY_PATTERN.match(clean_line)
+Overcurrent (50/51) and directional/non-directional Earth Fault (50N/51N, 67N) relays serve as backup protection for phase and high-resistance ground faults when primary Distance (21) does not clear the fault.
 
-        if md_match:
-            level = len(md_match.group(1))
-            heading_text = md_match.group(2).strip()
+Confirm why primary Distance (21) protection did not operate first: inspect DR traces for current magnitude, fault impedance loop, CVT fuse-fail flags, and PT/VT secondary MCB status.
 
-            flush_buffer()
+For high-resistance earth faults picked up by directional earth fault (67N / DEF), inspect corridor vegetation clearance, snapped conductors, and polluted/cracked insulator strings along the estimated distance span.
 
-            if level == 1:
-                current_category = heading_text
-                current_id = "DOC-00"
-                current_title = heading_text
-            elif level == 2:
-                current_category = heading_text
-                current_id, current_title = _parse_section_heading(heading_text, fallback_counter)
-            else:
-                current_id, current_title = _parse_section_heading(heading_text, fallback_counter)
-            continue
+Verify time-grading and current-pickup coordination curves with downstream 220kV feeders to eliminate sympathetic mal-operation.
 
-        if plain_sop_match:
-            flush_buffer()
-            current_id = plain_sop_match.group(1).upper()
-            current_title = plain_sop_match.group(2).strip()
-            continue
+Inspect the breaker trip circuit supervision relay (TCS), trip coils, and bay DC distribution fuse/MCB health.
 
-        if plain_cat_match:
-            flush_buffer()
-            current_category = clean_line
-            current_id, current_title = _parse_section_heading(clean_line, fallback_counter)
-            continue
+3. Power Transformer & ICT Protection Procedures
 
-        buffer_lines.append(line)
+SOP-3.1: Transformer Differential Protection (87T) — 400kV/220kV ICT Trip
 
-    flush_buffer()
-    return sections
+A Differential Protection (87T) trip on a 400kV/220kV Inter-Connecting Transformer (ICT) indicates an internal electrical fault within the CT differential zone (windings, internal leads, bushings, or tap changer compartment).
 
+CRITICAL — STRICT NO-CHARGING RULE: NEVER re-energize or trial-charge an ICT that has tripped on Differential (87T) or Master Trip Relay (86) lockout until full electrical diagnostics are completed and written clearance is granted by Executive Engineer (Testing) / Superintending Engineer and SLDC.
 
-def _split_with_overlap(text: str, max_chars: int = 950, overlap_chars: int = 160) -> list[str]:
-    """
-    Split an oversized section into overlapping windows while preferring natural
-    paragraph, line, sentence, or word boundaries.
-    """
-    clean_text = text.strip()
-    if len(clean_text) <= max_chars:
-        return [clean_text]
+Immediately verify whether simultaneous mechanical protections operated: Buchholz relay (trip/alarm), Oil Surge Relay (OSR) on OLTC, Pressure Relief Device (PRD), Winding Temperature Indicator (WTI), or Oil Temperature Indicator (OTI).
 
-    # Safety clamp so overlap can never prevent forward progress
-    if overlap_chars >= max_chars:
-        overlap_chars = max_chars // 4
+Visually inspect from safe distance for oil spray, smoke, displaced PRD flags, cracked HV/IV/LV condenser bushings, or LA flashover marks.
 
-    chunks: list[str] = []
-    start = 0
-    total_len = len(clean_text)
+Collect oil samples from the main tank and Buchholz chamber for Dissolved Gas Analysis (DGA) to check for acetylene, hydrogen, methane, and ethylene indicating arcing or thermal breakdown.
 
-    while start < total_len:
-        end = min(start + max_chars, total_len)
+Mandatory P&T pre-charging test suite before any energization approval:
 
-        # Snap cut point back to a natural separator in the second half of the window
-        if end < total_len:
-            search_floor = start + (max_chars // 2)
-            cut_pos = -1
-            for sep in ("\n\n", "\n", ". ", " "):
-                candidate = clean_text.rfind(sep, search_floor, end)
-                if candidate > cut_pos:
-                    cut_pos = candidate + (len(sep) if sep == ". " else 0)
-                    if sep in ("\n\n", "\n", ". "):
-                        break
-            if cut_pos > start:
-                end = cut_pos
+Insulation Resistance (IR / Megger) and Polarization Index (PI) on HV, IV, LV, and tertiary windings.
 
-        piece = clean_text[start:end].strip()
-        if piece:
-            chunks.append(piece)
+Transformer Turns Ratio (TTR) and winding resistance across tap positions.
 
-        if end >= total_len:
-            break
+Sweep Frequency Response Analysis (SFRA) if mechanical winding deformation is suspected.
 
-        # Step backward by overlap_chars, snapping forward to a word boundary
-        next_start = max(end - overlap_chars, start + 1)
-        space_pos = clean_text.find(" ", next_start, end)
-        if space_pos != -1 and space_pos + 1 < end:
-            next_start = space_pos + 1
+Bushing capacitance and tan-delta checks, plus differential CT polarity/ratio and relay stability test.
 
-        start = next_start
+SOP-3.2: Mechanical Transformer Protections (63 Buchholz, PRD, OSR, WTI/OTI)
 
-    return chunks
+Mechanical relays detect gas accumulation, pressure surges, and thermal overloads inside oil-immersed power transformers.
 
+Differentiate clearly between Alarm contacts (e.g., slow Buchholz gas accumulation) and Trip contacts (rapid oil surge).
 
-def chunk_sop_text(
-    raw_text: str,
-    source_file: str = "substation_sop.md",
-    max_chars: int = 950,
-    overlap_chars: int = 160,
-) -> list[SOPChunk]:
-    """
-    Convert raw SOP text into enriched, section-aware SOPChunk objects ready for
-    embedding and vector indexing (Day 4).
-    """
-    sections = _split_into_sections(raw_text)
-    all_chunks: list[SOPChunk] = []
+Check Buchholz gas sample color and flammability using approved testing kits: white/clear combustible gas often indicates insulation decomposition; yellow/grey suggests paper or arcing fault.
 
-    for sec in sections:
-        header_context = f"{sec['section_id']}: {sec['section_title']}"
-        pieces = _split_with_overlap(
-            sec["content"],
-            max_chars=max_chars,
-            overlap_chars=overlap_chars,
-        )
-        total_parts = len(pieces)
+Inspect cooling bank health (radiator fans and oil circulation pumps), auto/manual changeover relays, and ambient thermal loading profiles against nameplate MVA ratings.
 
-        for idx, piece in enumerate(pieces, start=1):
-            # Prefix each chunk with its section title so embeddings retain context
-            enriched_text = f"[{header_context}]\n{piece}"
-            combined_meta_text = f"{header_context} {sec['category']} {piece}"
+Confirm conservator magnetic oil level gauge (MOG) readings and silica gel breather condition before returning the transformer to service.
 
-            all_chunks.append(
-                SOPChunk(
-                    chunk_id=f"{sec['section_id']}-C{idx:02d}",
-                    source_file=source_file,
-                    category=sec["category"],
-                    section_id=sec["section_id"],
-                    section_title=sec["section_title"],
-                    part_index=idx,
-                    total_parts=total_parts,
-                    ansi_codes=extract_ansi_codes(combined_meta_text),
-                    voltage_levels=extract_voltage_levels(combined_meta_text),
-                    char_count=len(enriched_text),
-                    token_estimate=max(1, len(enriched_text) // 4),
-                    content=enriched_text,
-                )
-            )
+4. Busbar & Breaker Failure Protection
 
-    return all_chunks
+SOP-4.1: Busbar Protection (87B) & Local Breaker Backup (50BF / LBB)
 
+Busbar Differential (87B) and Breaker Failure / Local Breaker Backup (50BF / LBB) operations are high-impact station events that isolate an entire bus section and trip multiple connected bays simultaneously.
 
-def load_and_chunk_document(
-    file_path: str,
-    max_chars: int = 950,
-    overlap_chars: int = 160,
-    source_label: Optional[str] = None,
-) -> list[SOPChunk]:
-    """Read a document from disk (.md, .txt, or .pdf) and return structured SOPChunks."""
-    raw_text = read_document_text(file_path)
-    source_name = source_label or os.path.basename(file_path)
-    return chunk_sop_text(
-        raw_text=raw_text,
-        source_file=source_name,
-        max_chars=max_chars,
-        overlap_chars=overlap_chars,
-    )
+CRITICAL — FULL BUS ISOLATION ASSESSMENT: Do not re-energize the tripped bus section until every bay connected to that bus has been visually inspected and confirmed fault-free, and SLDC approves staged bus restoration.
 
+Check both the Check Zone and Discriminating Zone flags on the 87B panel, along with isolator auxiliary contact status indicators (89A/89B) that control bus-zone replica mapping.
 
-def save_chunks_json(chunks: list[SOPChunk], output_path: str = "sop_chunks.json") -> str:
-    """Persist chunked SOP output to JSON for inspection or downstream indexing."""
-    payload = {
-        "total_chunks": len(chunks),
-        "chunks": [chunk.to_dict() for chunk in chunks],
-    }
-    with open(output_path, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, ensure_ascii=False)
-    return output_path
+For a 50BF / LBB trip, identify which circuit breaker failed to interrupt fault current within the LBB timer (typically 150–250 ms). Inspect that CB's SF6 gas pressure (alarm vs lockout), operating mechanism (spring/hydraulic/pneumatic pressure), trip coils, and pole discrepancy relay flags.
 
+Coordinate bus transfer or double-bus switching only after verifying interlock integrity and confirming healthy bus-coupler protection.
 
-if __name__ == "__main__":
-    default_sop = os.path.join(os.path.dirname(os.path.abspath(__file__)), "substation_sop.md")
-    try:
-        generated_chunks = load_and_chunk_document(default_sop)
-        out_file = save_chunks_json(generated_chunks, "sop_chunks.json")
-        print(f"[rag-chunker] Parsed {len(generated_chunks)} chunks -> {out_file}\n")
-        for item in generated_chunks:
-            print(
-                f"  - {item.chunk_id:<12} | ANSI={item.ansi_codes} | "
-                f"kV={item.voltage_levels} | ~{item.token_estimate} tok | {item.section_title}"
-            )
-    except Exception as exc:
-        print(f"[rag-chunker] Error: {exc}")
+5. Logging, Diagnostics & Shift Handover Standards
+
+SOP-5.1: Disturbance Recorder (DR), Event Logger (EL) & Mandatory Reporting
+
+Accurate digital fault evidence is mandatory for every EHV tripping and underpins root-cause engineering reviews.
+
+Extract and archive DR (COMTRADE) and EL CSV/text files within 30 minutes of any 400kV/220kV trip event.
+
+Verify GPS time synchronization across numerical relays and station SCADA so cross-substation event sequencing stays aligned to millisecond accuracy.
+
+Submit preliminary tripping intimation to SLDC within 15 minutes and complete the formal tripping analysis report within 24 hours (or per grid-code timeline).
+
+Flag any feeder experiencing 2 or more trips or auto-recloses within a rolling 24-hour window as a Recurrent Fault Pattern requiring immediate line patrolling and relay audit.
+
+SOP-5.2: Control-Room Shift Handover & Severity Classification Matrix
+
+Every outgoing control-room shift engineer must classify shift severity consistently before signing over operations to the incoming engineer:
+
+LOW: Zero trips, or a single transient line fault cleared by successful Auto-Reclose (79) with normal post-fault loading.
+
+MODERATE: Single feeder lockout or trip on non-critical voltage level with stable system redundancy and no equipment damage indicators.
+
+HIGH: Persistent Zone-2/Zone-3 trip, backup Overcurrent (50/51) trip suggesting primary relay review, or repeated trips on the same 400kV feeder within 24 hours.
+
+CRITICAL: Any Transformer Differential (87T) trip, Busbar Differential (87B) trip, Breaker Failure (50BF / LBB) operation, multi-bay outage, or suspected physical equipment failure.
