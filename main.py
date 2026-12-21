@@ -7,6 +7,7 @@ from typing import Optional
 import pandas as pd
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from google import genai
+from google.genai import types
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -62,6 +63,16 @@ class FaultEvent(BaseModel):
     relay_operated: str
     fault_zone: str
     status: str = "Tripped"
+
+
+# Pydantic schema enforcing Structured JSON Output from Gemini
+class ShiftHandoverReport(BaseModel):
+    shift_severity: str
+    executive_summary: str
+    critical_feeders: list[str]
+    relay_operation_review: list[str]
+    probable_root_causes: list[str]
+    action_checklist: list[str]
 
 
 # Automatically populate an empty SQLite DB on Render container startup
@@ -151,10 +162,44 @@ def _build_fault_breakdown(records: list) -> dict:
     }
 
 
-# Call Gemini with automatic retry on transient 503/429 errors and model fallback
-def _generate_report_with_fallback(api_key: str, prompt: str, retries_per_model: int = 2) -> tuple[str, str]:
+# Format validated ShiftHandoverReport JSON into clean Markdown for Streamlit
+def _format_report_markdown(report: ShiftHandoverReport, model_used: str) -> str:
+    feeders_md = "\n".join(f"- {item}" for item in report.critical_feeders) or "- None"
+    relays_md = "\n".join(f"- {item}" for item in report.relay_operation_review) or "- None"
+    causes_md = "\n".join(f"- {item}" for item in report.probable_root_causes) or "- None"
+    actions_md = "\n".join(f"- [ ] {item}" for item in report.action_checklist) or "- [ ] No immediate actions"
+
+    return (
+        f"### Shift Severity: {report.shift_severity.upper()}\n\n"
+        f"#### 1. Executive Shift Summary\n"
+        f"{report.executive_summary}\n\n"
+        f"#### 2. Critical Feeders & Equipment Requiring Attention\n"
+        f"{feeders_md}\n\n"
+        f"#### 3. Protection & Relay Operation Review\n"
+        f"{relays_md}\n\n"
+        f"#### 4. Probable Root Causes & Fault Patterns\n"
+        f"{causes_md}\n\n"
+        f"#### 5. Incoming Shift Inspection Checklist\n"
+        f"{actions_md}\n\n"
+        f"---\n"
+        f"Generated with structured Pydantic schema via {model_used}."
+    )
+
+
+# Call Gemini with Structured JSON Output, retry on 503/429, and model fallback
+def _generate_structured_report_with_fallback(
+    api_key: str,
+    prompt: str,
+    retries_per_model: int = 2,
+) -> tuple[ShiftHandoverReport, str]:
     client = genai.Client(api_key=api_key)
     last_error = None
+
+    config = types.GenerateContentConfig(
+        response_mime_type="application/json",
+        response_schema=ShiftHandoverReport,
+        temperature=0.2,
+    )
 
     for model_name in GEMINI_MODEL_FALLBACKS:
         for attempt in range(1, retries_per_model + 1):
@@ -162,9 +207,12 @@ def _generate_report_with_fallback(api_key: str, prompt: str, retries_per_model:
                 response = client.models.generate_content(
                     model=model_name,
                     contents=prompt,
+                    config=config,
                 )
-                report_text = response.text or "No summary returned by Gemini."
-                return report_text, model_name
+                if not response.text:
+                    raise RuntimeError("Empty JSON response returned by Gemini.")
+                structured_report = ShiftHandoverReport.model_validate_json(response.text)
+                return structured_report, model_name
             except Exception as exc:
                 last_error = exc
                 err_msg = str(exc).upper()
@@ -256,7 +304,7 @@ def get_faults_summary(db: Session = Depends(get_db)):
     return _build_fault_breakdown(records)
 
 
-# Generate an AI Shift Handover & Root-Cause Analysis report using Gemini
+# Generate a Structured AI Shift Handover & Root-Cause Analysis report using Gemini
 @app.get("/faults/ai-report")
 @app.post("/faults/ai-report")
 @app.get("/faults/report")
@@ -270,6 +318,7 @@ def generate_shift_handover_report(db: Session = Depends(get_db)):
         empty_msg = "No fault events found in the database. Upload a tripping log CSV first."
         return {
             "shift_handover_report": empty_msg,
+            "structured_report": None,
             "summary": empty_msg,
             "report": empty_msg,
             "model_used": None,
@@ -287,11 +336,13 @@ def generate_shift_handover_report(db: Session = Depends(get_db)):
         "an official Shift Handover & Root-Cause Analysis Report for the incoming shift engineer.\n\n"
         "Analyze the following recorded substation tripping and protection events:\n"
         + "\n".join(event_lines)
-        + "\n\nProvide a concise, structured technical handover covering:\n"
-        "1. Executive Shift Summary (total trippings, affected 400kV/220kV feeders, severity)\n"
-        "2. Protection & Relay Operation Review (Distance Zone-1/2, Differential 87T, Overcurrent, Auto-Reclose status)\n"
-        "3. Probable Root Causes & Recurrent Fault Patterns\n"
-        "4. Immediate Action Items & Switchyard Inspection Checklist for Incoming Shift"
+        + "\n\nFill every field of the JSON schema accurately:\n"
+        "- shift_severity: One of CRITICAL, HIGH, MODERATE, or LOW (rate CRITICAL if 87T Differential or repeated feeder lockouts occurred).\n"
+        "- executive_summary: Concise 2-3 sentence summary of total trippings, affected 400kV/220kV feeders, and grid impact.\n"
+        "- critical_feeders: List of highest-priority feeders or transformers needing immediate attention.\n"
+        "- relay_operation_review: Bullet points reviewing Distance (21) Zone-1/2, Differential (87T), Overcurrent (50/51), and Auto-Reclose status.\n"
+        "- probable_root_causes: Specific technical root causes and recurrent fault patterns.\n"
+        "- action_checklist: Concrete switchyard inspection and relay-testing steps for the incoming shift."
     )
 
     api_key = os.getenv("GEMINI_API_KEY")
@@ -302,11 +353,16 @@ def generate_shift_handover_report(db: Session = Depends(get_db)):
         )
 
     try:
-        report_text, model_used = _generate_report_with_fallback(api_key=api_key, prompt=prompt)
+        structured_report, model_used = _generate_structured_report_with_fallback(
+            api_key=api_key,
+            prompt=prompt,
+        )
+        markdown_text = _format_report_markdown(structured_report, model_used)
         return {
-            "shift_handover_report": report_text,
-            "summary": report_text,
-            "report": report_text,
+            "shift_handover_report": markdown_text,
+            "structured_report": structured_report.model_dump(),
+            "summary": markdown_text,
+            "report": markdown_text,
             "model_used": model_used,
             **breakdown,
         }
