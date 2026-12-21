@@ -8,6 +8,8 @@ Combines:
 - Day 3: Section-aware Substation SOP document chunking & ANSI-code inspection (/sop/chunks)
 - Day 4: Hybrid Vector Search (Gemini embeddings + cosine similarity + ANSI boosting)
          and strictly grounded SOP Q&A with [SOP-X.Y] citations (/sop/query)
+- Day 5: Live Fault Telemetry + SOP RAG cross-referencing (/faults/ai-report &
+         /faults/{fault_id}/sop-guidance)
 """
 
 import io
@@ -245,7 +247,7 @@ def _seed_database_if_empty() -> None:
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
-    """Startup hook: auto-seed SQLite DB and warm the Day 4 SOP vector index if available."""
+    """Startup hook: auto-seed SQLite DB and warm the Day 4/5 SOP vector index if available."""
     _seed_database_if_empty()
     if os.path.exists(SOP_FILE_PATH):
         try:
@@ -309,7 +311,7 @@ def _format_handover_markdown(report: ShiftHandoverReport) -> str:
     if report.safety_alerts:
         sections.append(
             "#### Critical Safety & Charging Alerts\n"
-            + "\n".join(f"- **ALERT:** {item}" for item in report.safety_alerts)
+            + "\n".join(f"- ALERT: {item}" for item in report.safety_alerts)
         )
     sections.extend(
         [
@@ -326,7 +328,7 @@ def _format_handover_markdown(report: ShiftHandoverReport) -> str:
     if report.sop_citations:
         sections.append(
             "#### SOP Sections Referenced\n"
-            + ", ".join(f"`[{sec}]`" for sec in report.sop_citations)
+            + ", ".join(f"[{sec}]" for sec in report.sop_citations)
         )
     return "\n\n".join(sections)
 
@@ -339,6 +341,7 @@ def health_check(db: Session = Depends(get_db)):
     """Service health and operational status summary."""
     return {
         "status": "online",
+        "version": "5.0.0",
         "service": "400kV EHV Substation Fault Analytics & RAG API",
         "fault_records_count": db.query(FaultRecord).count(),
         "sop_index": get_index_status(),
@@ -415,7 +418,7 @@ def generate_ai_shift_report(db: Session = Depends(get_db)):
     """
     Day 5 Telemetry + RAG Shift Handover:
     Cross-references live SQLite substation fault events against retrieved SOP
-    procedures (`substation_sop.md`) and generates a schema-validated,
+    procedures (substation_sop.md) and generates a schema-validated,
     citation-grounded Shift Handover Report with retry & model fallback.
     """
     started_at = time.perf_counter()
