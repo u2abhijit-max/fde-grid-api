@@ -1,6 +1,20 @@
-""" Section-Aware Document Ingestion & Chunking Pipeline (Day 3 — Production RAG) Splits 400kV/220kV substation SOP manuals (Markdown, plain text, or optional PDF) along semantic heading boundaries first, then applies overlapping sliding-window sub-chunking only when an individual section exceeds max_chars. Every produced chunk carries deterministic citation metadata: - chunk_id (e.g., "SOP-3.1-C01") - source_file (filename for grounded citations) - category (parent section title) - section_id (e.g., "SOP-3.1") - section_title (full heading title) - ansi_codes (detected relay protection codes such as 21, 50/51, 87T, 79, 50BF) - voltage_levels (detected EHV/HV levels such as 400kV, 220kV) - char_count & token_estimate """
+"""
+Section-Aware Document Ingestion & Chunking Pipeline (Day 3 - Production RAG)
 
-from __future__ import annotations
+Splits 400kV/220kV substation SOP manuals (Markdown, plain text, or optional PDF)
+along semantic heading boundaries first, then applies overlapping sliding-window
+sub-chunking only when an individual section exceeds max_chars.
+
+Every produced chunk carries deterministic citation metadata:
+- chunk_id       (e.g., "SOP-3.1-C01")
+- source_file    (filename for grounded citations)
+- category       (parent section title)
+- section_id     (e.g., "SOP-3.1")
+- section_title  (full heading title)
+- ansi_codes     (detected relay protection codes such as 21, 50/51, 87T, 79, 50BF)
+- voltage_levels (detected EHV/HV levels such as 400kV, 220kV)
+- char_count & token_estimate
+"""
 
 import json
 import os
@@ -8,20 +22,24 @@ import re
 from dataclasses import asdict, dataclass
 from typing import Optional
 
-# Regex patterns for Markdown headings and SOP section IDs
-MD_HEADING_PATTERN = re.compile(r"^(#{1,3})\s+(.+?)\s*$")
-SOP_ID_PATTERN = re.compile(r"^(SOP-\d+(?:\.\d+))\b[:\s\-—](.*)$", re.IGNORECASE)
-PLAIN_SOP_HEADING_PATTERN = re.compile(r"^(SOP-\d+(?:\.\d+))\s[:\-—]\s*(.+)$", re.IGNORECASE)
+# Regex patterns for Markdown headings, numbered categories, and SOP section IDs
+MD_HEADING_PATTERN = re.compile(r"^(#{1,3})\s+(.+?)\s{0,5}$")
+PLAIN_CATEGORY_PATTERN = re.compile(r"^\d+\.\s+[A-Z][^.\n]{3,90}$")
+SOP_ID_PATTERN = re.compile(r"^(SOP-\d+(?:\.\d+){0,3})\b[:\s\-–—]{0,4}(.*)$", re.IGNORECASE)
+PLAIN_SOP_HEADING_PATTERN = re.compile(
+    r"^(SOP-\d+(?:\.\d+){0,3})\s{0,3}[:\-–—]\s{0,3}(.+)$",
+    re.IGNORECASE,
+)
 
 # Extract standard ANSI protection codes without matching unrelated numbers (dates, distances)
 ANSI_CODE_PATTERN = re.compile(
     r"(?:\b(?:50/51N?|50BF|51N|67N|87T|87B|87L)\b"
-    r"|\(\s*(21|50|51|63|64|79|86|95)\s*\)"
+    r"|\((21|50|51|63|64|79|86|95)\)"
     r"|\b(?:Relay|ANSI)\s+(21|50|51|63|64|79|86)\b)"
 )
 
 # Extract substation nominal voltage classes
-VOLTAGE_PATTERN = re.compile(r"\b(400|220|132|66|33|11)\s*kV\b", re.IGNORECASE)
+VOLTAGE_PATTERN = re.compile(r"\b(400|220|132|66|33|11)\s{0,2}kV\b", re.IGNORECASE)
 
 
 @dataclass
@@ -61,7 +79,10 @@ def extract_voltage_levels(text: str) -> list[str]:
 
 
 def read_document_text(file_path: str) -> str:
-    """ Read raw text from a .md, .txt, or .pdf file. Uses stdlib file I/O for text/Markdown and optional pypdf for PDFs. """
+    """
+    Read raw text from a .md, .txt, or .pdf file.
+    Uses stdlib file I/O for text/Markdown and optional pypdf for PDFs.
+    """
     if not os.path.exists(file_path):
         raise FileNotFoundError(f"SOP document not found: {file_path}")
 
@@ -77,7 +98,7 @@ def read_document_text(file_path: str) -> str:
         except ImportError as exc:
             raise RuntimeError(
                 "PDF ingestion requires the 'pypdf' package. "
-                "Install it with pip install pypdf or upload a .md / .txt file."
+                "Install it with `pip install pypdf` or upload a .md / .txt file."
             ) from exc
 
         reader = PdfReader(file_path)
@@ -103,7 +124,13 @@ def _parse_section_heading(heading_text: str, fallback_num: int) -> tuple[str, s
 
 
 def _split_into_sections(raw_text: str) -> list[dict]:
-    """ Parse raw document text into logical sections using Markdown headings (#, ##, ###) or plain-text SOP lines (e.g., 'SOP-2.1: ...'). Header-only parent headings are stored as category context rather than producing empty chunks. """
+    """
+    Parse raw document text into logical sections using Markdown headings (#, ##, ###)
+    or plain-text SOP lines (e.g., 'SOP-2.1: ...' and '2. Transmission Line...').
+
+    Header-only parent headings are stored as `category` context rather than
+    producing empty chunks.
+    """
     sections: list[dict] = []
     current_category = "General Reference"
     current_id = "DOC-00"
@@ -115,8 +142,8 @@ def _split_into_sections(raw_text: str) -> list[dict]:
         nonlocal fallback_counter
         body = "\n".join(buffer_lines).strip()
         # Strip horizontal rule dividers and HTML page comments when checking emptiness
-        meaningful_body = re.sub(r"(?m)^\s*---+\s*$", "", body)
-        meaningful_body = re.sub(r"<!--.*?-->", "", meaningful_body, flags=re.DOTALL).strip()
+        meaningful_body = re.sub(r"(?m)^\s{0,5}-{3,}\s{0,5}$", "", body)
+        meaningful_body = re.sub(r"<!--[\s\S]{0,120}?-->", "", meaningful_body).strip()
         if len(meaningful_body) >= 30:
             sections.append(
                 {
@@ -130,8 +157,10 @@ def _split_into_sections(raw_text: str) -> list[dict]:
         buffer_lines.clear()
 
     for line in raw_text.splitlines():
+        clean_line = line.strip()
         md_match = MD_HEADING_PATTERN.match(line)
-        plain_sop_match = PLAIN_SOP_HEADING_PATTERN.match(line.strip())
+        plain_sop_match = PLAIN_SOP_HEADING_PATTERN.match(clean_line)
+        plain_cat_match = PLAIN_CATEGORY_PATTERN.match(clean_line)
 
         if md_match:
             level = len(md_match.group(1))
@@ -156,6 +185,12 @@ def _split_into_sections(raw_text: str) -> list[dict]:
             current_title = plain_sop_match.group(2).strip()
             continue
 
+        if plain_cat_match:
+            flush_buffer()
+            current_category = clean_line
+            current_id, current_title = _parse_section_heading(clean_line, fallback_counter)
+            continue
+
         buffer_lines.append(line)
 
     flush_buffer()
@@ -163,7 +198,10 @@ def _split_into_sections(raw_text: str) -> list[dict]:
 
 
 def _split_with_overlap(text: str, max_chars: int = 950, overlap_chars: int = 160) -> list[str]:
-    """ Split an oversized section into overlapping windows while preferring natural paragraph, line, sentence, or word boundaries. """
+    """
+    Split an oversized section into overlapping windows while preferring natural
+    paragraph, line, sentence, or word boundaries.
+    """
     clean_text = text.strip()
     if len(clean_text) <= max_chars:
         return [clean_text]
@@ -210,8 +248,16 @@ def _split_with_overlap(text: str, max_chars: int = 950, overlap_chars: int = 16
     return chunks
 
 
-def chunk_sop_text( raw_text: str, source_file: str = "substation_sop.md", max_chars: int = 950, overlap_chars: int = 160, ) -> list[SOPChunk]:
-    """ Convert raw SOP text into enriched, section-aware SOPChunk objects ready for embedding and vector indexing (Day 4). """
+def chunk_sop_text(
+    raw_text: str,
+    source_file: str = "substation_sop.md",
+    max_chars: int = 950,
+    overlap_chars: int = 160,
+) -> list[SOPChunk]:
+    """
+    Convert raw SOP text into enriched, section-aware SOPChunk objects ready for
+    embedding and vector indexing (Day 4).
+    """
     sections = _split_into_sections(raw_text)
     all_chunks: list[SOPChunk] = []
 
@@ -249,7 +295,12 @@ def chunk_sop_text( raw_text: str, source_file: str = "substation_sop.md", max_c
     return all_chunks
 
 
-def load_and_chunk_document( file_path: str, max_chars: int = 950, overlap_chars: int = 160, source_label: Optional[str] = None, ) -> list[SOPChunk]:
+def load_and_chunk_document(
+    file_path: str,
+    max_chars: int = 950,
+    overlap_chars: int = 160,
+    source_label: Optional[str] = None,
+) -> list[SOPChunk]:
     """Read a document from disk (.md, .txt, or .pdf) and return structured SOPChunks."""
     raw_text = read_document_text(file_path)
     source_name = source_label or os.path.basename(file_path)
@@ -273,14 +324,14 @@ def save_chunks_json(chunks: list[SOPChunk], output_path: str = "sop_chunks.json
 
 
 if __name__ == "__main__":
-    default_sop = os.path.join(os.path.dirname(os.path.abspath(__file__)), "substation_sop.md")
+    default_sop = os.path.join(os.getcwd(), "substation_sop.md")
     try:
         generated_chunks = load_and_chunk_document(default_sop)
         out_file = save_chunks_json(generated_chunks, "sop_chunks.json")
         print(f"[rag-chunker] Parsed {len(generated_chunks)} chunks -> {out_file}\n")
         for item in generated_chunks:
             print(
-                f" - {item.chunk_id:<12} | ANSI={item.ansi_codes} | "
+                f"  - {item.chunk_id:<12} | ANSI={item.ansi_codes} | "
                 f"kV={item.voltage_levels} | ~{item.token_estimate} tok | {item.section_title}"
             )
     except Exception as exc:
