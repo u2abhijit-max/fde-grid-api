@@ -1,6 +1,6 @@
 """ Section-Aware Document Ingestion & Chunking Pipeline (Day 3 — Production RAG) Splits 400kV/220kV substation SOP manuals (Markdown, plain text, or optional PDF) along semantic heading boundaries first, then applies overlapping sliding-window sub-chunking only when an individual section exceeds max_chars. Every produced chunk carries deterministic citation metadata: - chunk_id (e.g., "SOP-3.1-C01") - source_file (filename for grounded citations) - category (parent section title) - section_id (e.g., "SOP-3.1") - section_title (full heading title) - ansi_codes (detected relay protection codes such as 21, 50/51, 87T, 79, 50BF) - voltage_levels (detected EHV/HV levels such as 400kV, 220kV) - char_count & token_estimate """
 
-from _future_ import annotations
+from __future__ import annotations
 
 import json
 import os
@@ -272,8 +272,8 @@ def save_chunks_json(chunks: list[SOPChunk], output_path: str = "sop_chunks.json
     return output_path
 
 
-if _name_ == "_main_":
-    default_sop = os.path.join(os.path.dirname(os.path.abspath(_file_)), "substation_sop.md")
+if __name__ == "__main__":
+    default_sop = os.path.join(os.path.dirname(os.path.abspath(__file__)), "substation_sop.md")
     try:
         generated_chunks = load_and_chunk_document(default_sop)
         out_file = save_chunks_json(generated_chunks, "sop_chunks.json")
