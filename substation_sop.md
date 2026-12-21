@@ -35,7 +35,7 @@ Distance Protection Relay (21) Zone-1 provides high-speed instantaneous clearanc
 Single-Phase Successful Auto-Reclose (79):
 If a transient single-line-to-ground fault clears via successful Auto-Reclose (79) (typical dead time 1.0 s on 400kV lines), record the phase, fault distance locator reading, fault current magnitude, and relay zone flag.
 Keep the line under heightened control-room monitoring for 24 hours. Report the successful AR event to SLDC during routine logging.
-Schedule corridor patrolling near the computed fault distance location (tower span ±2 km) during daylight hours to check for bird droppings, flashover marks, kite strings, or tree/crop clearance issues.
+Schedule corridor patrolling near the computed fault distance location (tower span +/- 2 km) during daylight hours to check for bird droppings, flashover marks, kite strings, or tree/crop clearance issues.
 
 Unsuccessful Auto-Reclose / Three-Phase Lockout:
 Do not attempt repeated manual trial charging beyond utility-approved limits (normally zero manual trial after a confirmed 3-phase fault or after an unsuccessful AR on permanent fault without SLDC approval).
