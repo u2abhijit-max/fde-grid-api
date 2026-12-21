@@ -221,6 +221,8 @@ def get_faults_summary(db: Session = Depends(get_db)):
 
 
 # Generate an AI Shift Handover & Root-Cause Analysis report using Gemini 2.5 Flash
+@app.get("/faults/ai-report")
+@app.post("/faults/ai-report")
 @app.post("/faults/summary")
 @app.get("/faults/ai-summary")
 @app.post("/faults/ai-summary")
@@ -228,8 +230,6 @@ def get_faults_summary(db: Session = Depends(get_db)):
 @app.post("/faults/handover")
 @app.get("/faults/report")
 @app.post("/faults/report")
-@app.get("/ai-summary")
-@app.post("/ai-summary")
 def generate_shift_handover_summary(db: Session = Depends(get_db)):
     records = db.query(FaultRecord).all()
     breakdown = _build_fault_breakdown(records)
@@ -237,11 +237,9 @@ def generate_shift_handover_summary(db: Session = Depends(get_db)):
     if not records:
         empty_msg = "No fault events found in the database. Upload a tripping log CSV first."
         return {
+            "shift_handover_report": empty_msg,
             "summary": empty_msg,
             "report": empty_msg,
-            "handover_report": empty_msg,
-            "ai_report": empty_msg,
-            "analysis": empty_msg,
             **breakdown,
         }
 
@@ -279,11 +277,9 @@ def generate_shift_handover_summary(db: Session = Depends(get_db)):
         )
         report_text = response.text or "No summary returned by Gemini."
         return {
+            "shift_handover_report": report_text,
             "summary": report_text,
             "report": report_text,
-            "handover_report": report_text,
-            "ai_report": report_text,
-            "analysis": report_text,
             **breakdown,
         }
 
