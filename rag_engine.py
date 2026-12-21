@@ -298,7 +298,7 @@ def _generate_grounded_answer(
     question: str,
     retrieved_chunks: list[dict],
     retries_per_model: int = 2,
-) -> tuple[SOPAnswerResponse, str]:
+) -> tuple[SOPAnswerResponse, str, dict[str, int]]:
     """Generate a strictly grounded answer citing only the retrieved SOP excerpts."""
     context_blocks = []
     for idx, ch in enumerate(retrieved_chunks, start=1):
@@ -345,7 +345,13 @@ def _generate_grounded_answer(
                 if not response.text:
                     raise RuntimeError("Empty JSON response returned by Gemini.")
                 parsed = SOPAnswerResponse.model_validate_json(response.text)
-                return parsed, model_name
+                meta = getattr(response, "usage_metadata", None)
+                usage = {
+                    "prompt_tokens": int(getattr(meta, "prompt_token_count", 0) or 0) if meta else 0,
+                    "output_tokens": int(getattr(meta, "candidates_token_count", 0) or 0) if meta else 0,
+                    "total_tokens": int(getattr(meta, "total_token_count", 0) or 0) if meta else 0,
+                }
+                return parsed, model_name, usage
             except Exception as exc:
                 last_error = exc
                 err_upper = str(exc).upper()
@@ -408,10 +414,11 @@ def answer_sop_query(
             "retrieval_mode": retrieval_mode,
             "model_used": None,
             "latency_ms": elapsed_ms,
+            "token_usage": {"prompt_tokens": 0, "output_tokens": 0, "total_tokens": 0},
             "sources": retrieved,
         }
 
-    rag_answer, model_used = _generate_grounded_answer(
+    rag_answer, model_used, token_usage = _generate_grounded_answer(
         api_key=key,
         question=clean_question,
         retrieved_chunks=retrieved,
@@ -427,6 +434,7 @@ def answer_sop_query(
         "retrieval_mode": retrieval_mode,
         "model_used": model_used,
         "latency_ms": elapsed_ms,
+        "token_usage": token_usage,
         "sources": [
             {
                 "chunk_id": item["chunk_id"],
