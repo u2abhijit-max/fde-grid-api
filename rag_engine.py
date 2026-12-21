@@ -440,3 +440,146 @@ def answer_sop_query(
             for item in retrieved
         ],
     }
+
+
+def retrieve_sop_context_for_faults(
+    fault_events: list[dict],
+    sop_path: str,
+    top_k_per_fault: int = 2,
+    max_total_chunks: int = 6,
+    api_key: Optional[str] = None,
+) -> tuple[list[dict], str]:
+    """
+    Day 5 Telemetry-to-SOP Retriever:
+    Deduplicates active fault patterns, generates a single batched Gemini embedding
+    call for all unique patterns, merges top-matching SOP chunks, and always includes
+    SOP-5.2 (Severity Classification Matrix) when present so shift severity is grounded.
+    """
+    if not fault_events or not os.path.exists(sop_path):
+        return [], "unavailable"
+
+    key = api_key or os.getenv("GEMINI_API_KEY")
+    ensure_index_ready(sop_path=sop_path, api_key=key)
+
+    # Deduplicate fault signatures to keep latency low and avoid redundant embedding calls
+    grouped_patterns: dict[tuple[str, str, str], dict] = {}
+    for ev in fault_events:
+        zone = str(ev.get("zone") or "").strip()
+        relay = str(ev.get("relay") or "").strip()
+        status = str(ev.get("status") or "").strip()
+        feeder = str(ev.get("feeder") or "Unknown Feeder").strip()
+        fault_type = str(ev.get("fault_type") or "").strip()
+        remarks = str(ev.get("remarks") or "").strip()
+
+        signature = (zone.lower(), relay.lower(), status.lower())
+        if signature not in grouped_patterns:
+            query_text = (
+                f"Substation protection SOP response and mandatory testing for "
+                f"{zone} {relay} trip ({status}, {fault_type}) on {feeder}. {remarks}"
+            ).strip()
+            grouped_patterns[signature] = {
+                "query": query_text,
+                "feeders": [feeder],
+                "tokens": _tokenize(query_text),
+                "ansi_codes": set(extract_ansi_codes(query_text)),
+            }
+        elif feeder not in grouped_patterns[signature]["feeders"]:
+            grouped_patterns[signature]["feeders"].append(feeder)
+
+    patterns = list(grouped_patterns.values())[:8]
+    pattern_queries = [p["query"] for p in patterns]
+
+    # Single batched embedding request for all unique fault patterns
+    query_vectors: list[list[float]] = []
+    retrieval_mode = "lexical_fallback"
+    if STORE.has_vectors and key and pattern_queries:
+        try:
+            query_vectors = _embed_texts(
+                api_key=key,
+                texts=pattern_queries,
+                task_type="RETRIEVAL_QUERY",
+            )
+            retrieval_mode = "hybrid_vector"
+        except Exception:
+            query_vectors = [[] for _ in patterns]
+            retrieval_mode = "lexical_fallback"
+    else:
+        query_vectors = [[] for _ in patterns]
+
+    merged_by_chunk: dict[str, dict] = {}
+    for pattern, q_vec in zip(patterns, query_vectors):
+        scored_for_pattern: list[dict] = []
+        q_tokens = pattern["tokens"]
+        q_ansi = pattern["ansi_codes"]
+
+        for item in STORE.items:
+            chunk = item.chunk
+            vec_score = (
+                _cosine_similarity(q_vec, item.embedding)
+                if (q_vec and item.embedding)
+                else 0.0
+            )
+            lexical_score = (
+                len(q_tokens.intersection(item.token_set)) / len(q_tokens)
+                if q_tokens
+                else 0.0
+            )
+            ansi_bonus = 0.18 if q_ansi.intersection(set(chunk.ansi_codes)) else 0.0
+
+            if retrieval_mode == "hybrid_vector":
+                combined = (0.78 * vec_score) + (0.22 * lexical_score) + ansi_bonus
+            else:
+                combined = (0.75 * lexical_score) + (ansi_bonus * 1.4)
+
+            scored_for_pattern.append(
+                {
+                    "chunk_id": chunk.chunk_id,
+                    "section_id": chunk.section_id,
+                    "section_title": chunk.section_title,
+                    "category": chunk.category,
+                    "ansi_codes": chunk.ansi_codes,
+                    "score": round(combined, 4),
+                    "vector_score": round(vec_score, 4),
+                    "content": chunk.content,
+                }
+            )
+
+        scored_for_pattern.sort(key=lambda row: row["score"], reverse=True)
+        for top_row in scored_for_pattern[: max(1, top_k_per_fault)]:
+            cid = top_row["chunk_id"]
+            if cid not in merged_by_chunk:
+                top_row["matched_feeders"] = list(pattern["feeders"])
+                merged_by_chunk[cid] = top_row
+            else:
+                if top_row["score"] > merged_by_chunk[cid]["score"]:
+                    merged_by_chunk[cid]["score"] = top_row["score"]
+                    merged_by_chunk[cid]["vector_score"] = top_row["vector_score"]
+                for fdr in pattern["feeders"]:
+                    if fdr not in merged_by_chunk[cid]["matched_feeders"]:
+                        merged_by_chunk[cid]["matched_feeders"].append(fdr)
+
+    ranked = sorted(merged_by_chunk.values(), key=lambda row: row["score"], reverse=True)
+    selected = ranked[: max(1, max_total_chunks)]
+
+    # Always include SOP-5.2 (Severity Classification Matrix) if available so severity is SOP-grounded
+    if not any(ch["section_id"] == "SOP-5.2" for ch in selected):
+        for item in STORE.items:
+            if item.chunk.section_id == "SOP-5.2":
+                matrix_chunk = {
+                    "chunk_id": item.chunk.chunk_id,
+                    "section_id": item.chunk.section_id,
+                    "section_title": item.chunk.section_title,
+                    "category": item.chunk.category,
+                    "ansi_codes": item.chunk.ansi_codes,
+                    "score": 1.0,
+                    "vector_score": 0.0,
+                    "matched_feeders": ["All Shift Events (Severity Policy)"],
+                    "content": item.chunk.content,
+                }
+                if len(selected) >= max_total_chunks:
+                    selected[-1] = matrix_chunk
+                else:
+                    selected.append(matrix_chunk)
+                break
+
+    return selected, retrieval_mode
