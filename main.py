@@ -1,3 +1,5 @@
+""" 400kV/220kV EHV Substation Fault Analytics & AI Shift Handover API Includes: - Phase 1 (Days 1-2): SQLite CRUD, CSV ingestion, startup auto-seeding, Pydantic-enforced Structured JSON Gemini reports with retry & model fallback. - Phase 2 (Day 3): Section-aware SOP document chunking inspection endpoints (/sop/chunks and /sop/ingest-preview). """
+
 import io
 import os
 import tempfile
@@ -14,6 +16,10 @@ from sqlalchemy.orm import Session
 
 from database import FaultRecord, SessionLocal
 from rag_chunker import load_and_chunk_document
+
+# Resolve the absolute directory containing main.py once at startup
+BASE_DIR = os.path.dirname(os.path.abspath(_file_))
+
 # Default Dhule 400kV/220kV substation fault records used if sample_faults.csv is missing
 DEFAULT_SAMPLE_FAULTS = [
     {
@@ -84,7 +90,7 @@ def seed_sample_faults_if_empty() -> None:
             return
 
         valid_columns = set(FaultEvent.model_fields.keys())
-        csv_path = os.path.join(os.path.dirname(os.path.abspath(_file_)), "sample_faults.csv")
+        csv_path = os.path.join(BASE_DIR, "sample_faults.csv")
         inserted = 0
 
         if os.path.exists(csv_path):
@@ -371,14 +377,14 @@ def generate_shift_handover_report(db: Session = Depends(get_db)):
 # Inspect section-aware chunks generated from the bundled 400kV SOP manual (Day 3 RAG)
 @app.get("/sop/chunks")
 def get_sop_chunks( ansi_code: Optional[str] = None, max_chars: int = 950, overlap_chars: int = 160, ):
-    sop_path = os.path.join(os.path.dirname(os.path.abspath(_file_)), "substation_sop.md")
-    if not os.path.exists(sop_path):
-        raise HTTPException(
-            status_code=404,
-            detail="substation_sop.md not found in the repository root.",
-        )
-
     try:
+        sop_path = os.path.join(BASE_DIR, "substation_sop.md")
+        if not os.path.exists(sop_path):
+            raise HTTPException(
+                status_code=404,
+                detail=f"substation_sop.md not found at {sop_path}.",
+            )
+
         safe_max_chars = max(250, min(max_chars, 3000))
         safe_overlap = max(0, min(overlap_chars, safe_max_chars // 2))
         chunks = load_and_chunk_document(
@@ -398,6 +404,8 @@ def get_sop_chunks( ansi_code: Optional[str] = None, max_chars: int = 950, overl
             "total_chunks": len(chunks),
             "chunks": [chunk.to_dict() for chunk in chunks],
         }
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"SOP chunking failed: {str(exc)}")
 
