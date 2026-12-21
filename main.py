@@ -10,6 +10,7 @@ Combines:
          and strictly grounded SOP Q&A with [SOP-X.Y] citations (/sop/query)
 - Day 5: Live Fault Telemetry + SOP RAG cross-referencing (/faults/ai-report &
          /faults/{fault_id}/sop-guidance)
+- Day 6: Multi-Tool Gemini AI Copilot with live SQLite & SOP RAG tool calling (/agent/chat)
 """
 
 import io
@@ -37,6 +38,7 @@ from rag_engine import (
     rebuild_sop_index,
     retrieve_sop_context_for_faults,
 )
+from agent_engine import run_grid_copilot
 
 # ==============================================================================
 # CONFIGURATION & DATABASE SETUP
@@ -114,6 +116,16 @@ class SOPQueryRequest(BaseModel):
     ansi_code: Optional[str] = Field(
         default=None,
         description="Optional ANSI protection code filter (e.g., 87T, 21, 50BF, 79)",
+    )
+
+
+class AgentChatRequest(BaseModel):
+    """Request body schema for POST /agent/chat multi-tool AI Copilot."""
+
+    message: str = Field(..., min_length=2, description="Control-room engineer question or request")
+    history: Optional[list[dict[str, str]]] = Field(
+        default=None,
+        description="Optional recent chat history: [{'role': 'user'|'assistant', 'content': '...'}]",
     )
 
 
@@ -263,8 +275,8 @@ async def lifespan(application: FastAPI):
 # ==============================================================================
 app = FastAPI(
     title="400kV EHV Substation Fault Analytics & RAG API",
-    description="Production FDE API for substation fault telemetry, structured AI handovers, and grounded SOP RAG.",
-    version="5.0.0",
+    description="Production FDE API for substation fault telemetry, structured AI handovers, SOP RAG, and multi-tool Copilot.",
+    version="6.0.0",
     lifespan=lifespan,
 )
 
@@ -341,7 +353,7 @@ def health_check(db: Session = Depends(get_db)):
     """Service health and operational status summary."""
     return {
         "status": "online",
-        "version": "5.0.0",
+        "version": "6.0.0",
         "service": "400kV EHV Substation Fault Analytics & RAG API",
         "fault_records_count": db.query(FaultRecord).count(),
         "sop_index": get_index_status(),
@@ -739,3 +751,48 @@ def query_sop_post(payload: SOPQueryRequest):
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"SOP RAG query failed: {str(exc)}")
+
+
+# ==============================================================================
+# MULTI-TOOL AI AGENT / COPILOT ENDPOINTS (DAY 6)
+# ==============================================================================
+@app.get("/agent/chat")
+def agent_chat_get(
+    message: str = Query(..., min_length=2, description="Engineer question for the Multi-Tool Copilot"),
+    db: Session = Depends(get_db),
+):
+    """
+    Day 6 Multi-Tool Copilot (GET for quick browser verification):
+    Dynamically invokes SQLite fault queries and SOP vector search via Gemini tool calling.
+    """
+    try:
+        return run_grid_copilot(
+            message=message,
+            db=db,
+            fault_model=FaultRecord,
+            sop_path=SOP_FILE_PATH,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Agent execution failed: {str(exc)}")
+
+
+@app.post("/agent/chat")
+def agent_chat_post(payload: AgentChatRequest, db: Session = Depends(get_db)):
+    """
+    Day 6 Multi-Tool Copilot (POST JSON with optional conversation history):
+    Used by the Streamlit Control-Room Copilot tab.
+    """
+    try:
+        return run_grid_copilot(
+            message=payload.message,
+            db=db,
+            fault_model=FaultRecord,
+            sop_path=SOP_FILE_PATH,
+            history=payload.history,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Agent execution failed: {str(exc)}")
