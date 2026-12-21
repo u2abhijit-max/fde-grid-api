@@ -1,5 +1,6 @@
 import io
 import os
+from contextlib import asynccontextmanager
 from typing import Optional
 
 import pandas as pd
@@ -10,84 +11,44 @@ from sqlalchemy.orm import Session
 
 from database import FaultRecord, SessionLocal
 
-app = FastAPI(title="400kV Substation Fault API (SQLite)")
-
-
-class FaultEvent(BaseModel):
-    feeder_name: str
-    voltage_kv: int
-    relay_operated: str
-    fault_zone: str
-    status: str = "Tripped"
-
-
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
-
-@app.get("/")
-def health_check():
-    return {"system": "Grid Fault API", "database": "SQLite", "status": "Online"}
-
-
-@app.get("/faults")
-def get_all_faults(zone: Optional[str]…
-[23:17, 12/16/2026] AE UPASANI: import io
-import os
-from typing import Optional
-
-import pandas as pd
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
-from google import genai
-from pydantic import BaseModel
-from sqlalchemy.orm import Session
-
-from database import FaultRecord, SessionLocal
-
-app = FastAPI(title="400kV Substation Fault API (SQLite)")
-
-
-class FaultEvent(BaseModel):
-    feeder_name: str
-    voltage_kv: int
-    relay_operated: str
-    fault_zone: str
-    status: str = "Tripped"
-
-
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
-
-@app.get("/")
-def health_check():
-    return {"system": "Grid Fault API", "database": "SQLite", "status": "Online"}
-
-
-@app.get("/faults")
-def get_all_faults(zone: Optional[str] = None, d…
-[23:34, 12/16/2026] AE UPASANI: import io
-import os
-from typing import Optional
-
-import pandas as pd
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
-from google import genai
-from pydantic import BaseModel
-from sqlalchemy.orm import Session
-
-from database import FaultRecord, SessionLocal
-
-# Initialize FastAPI application
-app = FastAPI(title="400kV Substation Fault API (SQLite)")
+# Default Dhule 400kV/220kV substation fault records used if sample_faults.csv is missing
+DEFAULT_SAMPLE_FAULTS = [
+    {
+        "feeder_name": "400kV Dhule-Bableshwar Line 1",
+        "voltage_kv": 400,
+        "relay_operated": "Distance Protection (21)",
+        "fault_zone": "Zone 1",
+        "status": "Auto-Reclosed",
+    },
+    {
+        "feeder_name": "400kV Dhule-Bableshwar Line 1",
+        "voltage_kv": 400,
+        "relay_operated": "Distance Protection (21)",
+        "fault_zone": "Zone 2",
+        "status": "Tripped",
+    },
+    {
+        "feeder_name": "400kV Dhule-Khandwa Line 2",
+        "voltage_kv": 400,
+        "relay_operated": "Overcurrent (50/51)",
+        "fault_zone": "Zone 1",
+        "status": "Tripped",
+    },
+    {
+        "feeder_name": "220kV Dhule-Nandurbar Line",
+        "voltage_kv": 220,
+        "relay_operated": "Distance Protection (21)",
+        "fault_zone": "Zone 1",
+        "status": "Auto-Reclosed",
+    },
+    {
+        "feeder_name": "400kV ICT-1 Transformer",
+        "voltage_kv": 400,
+        "relay_operated": "Differential (87T)",
+        "fault_zone": "Local",
+        "status": "Tripped",
+    },
+]
 
 
 # Pydantic schema for validating incoming substation fault records
@@ -97,6 +58,58 @@ class FaultEvent(BaseModel):
     relay_operated: str
     fault_zone: str
     status: str = "Tripped"
+
+
+# Automatically populate an empty SQLite DB on Render container startup
+def seed_sample_faults_if_empty() -> None:
+    db = SessionLocal()
+    try:
+        if db.query(FaultRecord).count() > 0:
+            return
+
+        valid_columns = set(FaultEvent.model_fields.keys())
+        csv_path = os.path.join(os.path.dirname(os.path.abspath(_file_)), "sample_faults.csv")
+        inserted = 0
+
+        if os.path.exists(csv_path):
+            df = pd.read_csv(csv_path)
+            df.columns = [str(col).strip().lower().replace(" ", "_") for col in df.columns]
+
+            for _, row in df.iterrows():
+                record_data = {}
+                for col_name, value in row.items():
+                    if col_name in valid_columns and pd.notna(value):
+                        record_data[col_name] = value.item() if hasattr(value, "item") else value
+
+                if record_data:
+                    db.add(FaultRecord(**record_data))
+                    inserted += 1
+
+        # Fallback to built-in sample events if CSV was absent or yielded no valid rows
+        if inserted == 0:
+            for sample in DEFAULT_SAMPLE_FAULTS:
+                db.add(FaultRecord(**sample))
+                inserted += 1
+
+        db.commit()
+        print(f"[startup-seed] Inserted {inserted} sample fault records into SQLite.")
+
+    except Exception as exc:
+        db.rollback()
+        print(f"[startup-seed] Skipped auto-seed due to error: {exc}")
+    finally:
+        db.close()
+
+
+# FastAPI lifespan hook runs once when the server boots
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    seed_sample_faults_if_empty()
+    yield
+
+
+# Initialize FastAPI application
+app = FastAPI(title="400kV Substation Fault API (SQLite)", lifespan=lifespan)
 
 
 # Database session dependency for per-request SQLite connections
@@ -164,7 +177,7 @@ def log_new_fault(event: FaultEvent, db: Session = Depends(get_db)):
 # Bulk ingest 400kV substation tripping logs from an uploaded CSV file
 @app.post("/faults/upload-csv")
 async def upload_faults_csv(file: UploadFile = File(...), db: Session = Depends(get_db)):
-    if not file.filename.endswith(".csv"):
+    if not file.filename or not file.filename.lower().endswith(".csv"):
         raise HTTPException(status_code=400, detail="Only .csv files are supported.")
 
     try:
