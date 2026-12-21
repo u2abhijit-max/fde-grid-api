@@ -1,210 +1,340 @@
-""" 400kV/220kV EHV Substation Fault Analytics & AI Shift Handover API Includes: - Phase 1 (Days 1-2): SQLite CRUD, CSV ingestion, startup auto-seeding, Pydantic-enforced Structured JSON Gemini reports with retry & model fallback. - Phase 2 (Day 3): Section-aware SOP document chunking inspection endpoints (/sop/chunks and /sop/ingest-preview). """
+"""
+Hybrid Vector Search & Grounded RAG Engine (Day 4 - Production RAG)
 
-import io
+Features:
+- Generates semantic embeddings for SOP chunks using Gemini (`gemini-embedding-001`)
+  with asymmetric task types (`RETRIEVAL_DOCUMENT` vs `RETRIEVAL_QUERY`).
+- Performs exact in-memory cosine similarity (zero extra heavy dependencies,
+  sub-millisecond latency on Render free tier) combined with ANSI relay-code
+  and lexical hybrid boosting.
+- Gracefully falls back to lexical + ANSI retrieval if embedding APIs hit quota
+  or transient limits, reporting `retrieval_mode` for full FDE observability.
+- Enforces strict Pydantic JSON grounding (`SOPAnswerResponse`) so Gemini cites
+  exact `[SOP-X.Y]` sections and refuses to hallucinate out-of-scope procedures.
+"""
+
+import math
 import os
-import tempfile
+import re
 import time
-from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from typing import Optional
 
-import pandas as pd
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from google import genai
 from google.genai import types
 from pydantic import BaseModel
-from sqlalchemy.orm import Session
 
-from database import FaultRecord, SessionLocal
-from rag_chunker import load_and_chunk_document
+from rag_chunker import SOPChunk, extract_ansi_codes, load_and_chunk_document
 
-# Resolve the absolute directory containing main.py once at startup
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# Current GA Gemini embedding and generation models
+EMBEDDING_MODEL = "gemini-embedding-001"
+EMBEDDING_DIM = 768
+GENERATION_FALLBACKS = ("gemini-2.5-flash", "gemini-2.5-flash-lite")
 
-# Default Dhule 400kV/220kV substation fault records used if sample_faults.csv is missing
-DEFAULT_SAMPLE_FAULTS = [
-    {
-        "feeder_name": "400kV Dhule-Bableshwar Line 1",
-        "voltage_kv": 400,
-        "relay_operated": "Distance Protection (21)",
-        "fault_zone": "Zone 1",
-        "status": "Auto-Reclosed",
-    },
-    {
-        "feeder_name": "400kV Dhule-Bableshwar Line 1",
-        "voltage_kv": 400,
-        "relay_operated": "Distance Protection (21)",
-        "fault_zone": "Zone 2",
-        "status": "Tripped",
-    },
-    {
-        "feeder_name": "400kV Dhule-Khandwa Line 2",
-        "voltage_kv": 400,
-        "relay_operated": "Overcurrent (50/51)",
-        "fault_zone": "Zone 1",
-        "status": "Tripped",
-    },
-    {
-        "feeder_name": "220kV Dhule-Nandurbar Line",
-        "voltage_kv": 220,
-        "relay_operated": "Distance Protection (21)",
-        "fault_zone": "Zone 1",
-        "status": "Auto-Reclosed",
-    },
-    {
-        "feeder_name": "400kV ICT-1 Transformer",
-        "voltage_kv": 400,
-        "relay_operated": "Differential (87T)",
-        "fault_zone": "Local",
-        "status": "Tripped",
-    },
-]
+# Tokenization regex for lexical hybrid scoring (no paired asterisks)
+WORD_TOKEN_PATTERN = re.compile(r"[a-z0-9/]+")
 
-# Ordered Gemini models: primary model first, lightweight fallback second
-GEMINI_MODEL_FALLBACKS = ("gemini-2.5-flash", "gemini-2.5-flash-lite")
+STOP_WORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "for",
+    "from", "how", "i", "if", "in", "is", "it", "of", "on", "or", "should",
+    "that", "the", "this", "to", "we", "what", "when", "where", "which", "with",
+}
 
 
-# Pydantic schema for validating incoming substation fault records
-class FaultEvent(BaseModel):
-    feeder_name: str
-    voltage_kv: int
-    relay_operated: str
-    fault_zone: str
-    status: str = "Tripped"
+class SOPAnswerResponse(BaseModel):
+    """Pydantic schema enforcing grounded citations and anti-hallucination behavior."""
+
+    grounded: bool
+    answer: str
+    cited_sections: list[str]
+    safety_warning: Optional[str] = None
 
 
-# Pydantic schema enforcing Structured JSON Output from Gemini
-class ShiftHandoverReport(BaseModel):
-    shift_severity: str
-    executive_summary: str
-    critical_feeders: list[str]
-    relay_operation_review: list[str]
-    probable_root_causes: list[str]
-    action_checklist: list[str]
+@dataclass
+class IndexedChunk:
+    """Pairs an SOPChunk with its vector embedding and normalized token set."""
+
+    chunk: SOPChunk
+    embedding: list[float] = field(default_factory=list)
+    token_set: set[str] = field(default_factory=set)
 
 
-# Automatically populate an empty SQLite DB on Render container startup
-def seed_sample_faults_if_empty() -> None:
-    db = SessionLocal()
-    try:
-        if db.query(FaultRecord).count() > 0:
-            return
+@dataclass
+class SOPVectorStore:
+    """In-memory vector index state for the bundled 400kV/220kV SOP manual."""
 
-        valid_columns = set(FaultEvent.model_fields.keys())
-        csv_path = os.path.join(BASE_DIR, "sample_faults.csv")
-        inserted = 0
-
-        if os.path.exists(csv_path):
-            df = pd.read_csv(csv_path)
-            df.columns = [str(col).strip().lower().replace(" ", "_") for col in df.columns]
-
-            for _, row in df.iterrows():
-                record_data = {}
-                for col_name, value in row.items():
-                    if col_name in valid_columns and pd.notna(value):
-                        record_data[col_name] = value.item() if hasattr(value, "item") else value
-
-                if record_data:
-                    db.add(FaultRecord(**record_data))
-                    inserted += 1
-
-        if inserted == 0:
-            for sample in DEFAULT_SAMPLE_FAULTS:
-                db.add(FaultRecord(**sample))
-                inserted += 1
-
-        db.commit()
-        print(f"[startup-seed] Inserted {inserted} sample fault records into SQLite.")
-
-    except Exception as exc:
-        db.rollback()
-        print(f"[startup-seed] Skipped auto-seed due to error: {exc}")
-    finally:
-        db.close()
+    source_path: str = ""
+    source_mtime: float = 0.0
+    embedding_model: str = EMBEDDING_MODEL
+    has_vectors: bool = False
+    status_note: str = "Index not initialized yet."
+    items: list[IndexedChunk] = field(default_factory=list)
 
 
-# FastAPI lifespan hook runs once when the server boots
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    seed_sample_faults_if_empty()
-    yield
+# Module-level singleton index cache (built once per Render worker lifecycle)
+STORE = SOPVectorStore()
 
 
-# Initialize FastAPI application
-app = FastAPI(title="400kV Substation Fault API (SQLite)", lifespan=lifespan)
+def _tokenize(text: str) -> set[str]:
+    """Extract normalized non-stopword tokens for lexical hybrid scoring."""
+    raw_tokens = WORD_TOKEN_PATTERN.findall(text.lower())
+    return {tok for tok in raw_tokens if len(tok) > 1 and tok not in STOP_WORDS}
 
 
-# Database session dependency for per-request SQLite connections
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
+    """Compute exact normalized cosine similarity between two equal-length vectors."""
+    if not vec_a or not vec_b or len(vec_a) != len(vec_b):
+        return 0.0
+    dot_product = sum(a * b for a, b in zip(vec_a, vec_b))
+    norm_a = math.sqrt(sum(pow(a, 2) for a in vec_a))
+    norm_b = math.sqrt(sum(pow(b, 2) for b in vec_b))
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    return dot_product / (norm_a * norm_b)
 
 
-# Helper function to aggregate tripping counts for dashboard charts
-def _build_fault_breakdown(records: list) -> dict:
-    by_feeder = {}
-    by_zone = {}
-    by_relay = {}
-    by_status = {}
+def _embed_texts(
+    api_key: str,
+    texts: list[str],
+    task_type: str,
+    retries: int = 2,
+) -> list[list[float]]:
+    """Call Gemini Embeddings API with retry handling on transient errors."""
+    client = genai.Client(api_key=api_key)
+    config = types.EmbedContentConfig(
+        task_type=task_type,
+        output_dimensionality=EMBEDDING_DIM,
+    )
 
-    for rec in records:
-        feeder = getattr(rec, "feeder_name", None) or "Unknown Feeder"
-        zone = getattr(rec, "fault_zone", None) or "Unknown Zone"
-        relay = getattr(rec, "relay_operated", None) or "Unknown Relay"
-        status = getattr(rec, "status", None) or "Unknown Status"
+    last_error = None
+    for attempt in range(1, retries + 1):
+        try:
+            response = client.models.embed_content(
+                model=EMBEDDING_MODEL,
+                contents=texts,
+                config=config,
+            )
+            vectors = [list(emb.values) for emb in (response.embeddings or [])]
+            if len(vectors) != len(texts):
+                raise RuntimeError(
+                    f"Expected {len(texts)} embeddings, received {len(vectors)}."
+                )
+            return vectors
+        except Exception as exc:
+            last_error = exc
+            if attempt < retries:
+                time.sleep(1.0 * attempt)
 
-        by_feeder[feeder] = by_feeder.get(feeder, 0) + 1
-        by_zone[zone] = by_zone.get(zone, 0) + 1
-        by_relay[relay] = by_relay.get(relay, 0) + 1
-        by_status[status] = by_status.get(status, 0) + 1
+    raise RuntimeError(f"Embedding call failed: {last_error}")
 
+
+def rebuild_sop_index(sop_path: str, api_key: Optional[str] = None) -> dict:
+    """
+    Chunk the SOP manual and populate the in-memory vector index.
+    Falls back cleanly to lexical-only mode if GEMINI_API_KEY is absent or
+    embedding requests fail temporarily.
+    """
+    if not os.path.exists(sop_path):
+        raise FileNotFoundError(f"SOP manual not found at {sop_path}")
+
+    chunks = load_and_chunk_document(sop_path, max_chars=950, overlap_chars=160)
+    key = api_key or os.getenv("GEMINI_API_KEY")
+
+    vectors: list[list[float]] = []
+    has_vectors = False
+    status_note = "Indexed with Gemini vector embeddings."
+
+    if key and chunks:
+        try:
+            chunk_texts = [c.content for c in chunks]
+            vectors = _embed_texts(
+                api_key=key,
+                texts=chunk_texts,
+                task_type="RETRIEVAL_DOCUMENT",
+            )
+            has_vectors = True
+        except Exception as exc:
+            status_note = f"Vector embedding unavailable ({exc}); using lexical+ANSI fallback."
+            vectors = [[] for _ in chunks]
+    else:
+        status_note = "GEMINI_API_KEY missing; indexed in lexical+ANSI fallback mode."
+        vectors = [[] for _ in chunks]
+
+    indexed_items: list[IndexedChunk] = []
+    for chunk, vec in zip(chunks, vectors):
+        indexed_items.append(
+            IndexedChunk(
+                chunk=chunk,
+                embedding=vec,
+                token_set=_tokenize(f"{chunk.section_title} {chunk.content}"),
+            )
+        )
+
+    STORE.source_path = sop_path
+    STORE.source_mtime = os.path.getmtime(sop_path)
+    STORE.has_vectors = has_vectors
+    STORE.status_note = status_note
+    STORE.items = indexed_items
+
+    return get_index_status()
+
+
+def ensure_index_ready(sop_path: str, api_key: Optional[str] = None) -> None:
+    """Lazily build or refresh the SOP vector index if empty or if file changed."""
+    if not os.path.exists(sop_path):
+        raise FileNotFoundError(f"SOP manual not found at {sop_path}")
+
+    current_mtime = os.path.getmtime(sop_path)
+    needs_build = (
+        not STORE.items
+        or STORE.source_path != sop_path
+        or STORE.source_mtime != current_mtime
+        or (not STORE.has_vectors and bool(api_key or os.getenv("GEMINI_API_KEY")))
+    )
+    if needs_build:
+        rebuild_sop_index(sop_path=sop_path, api_key=api_key)
+
+
+def get_index_status() -> dict:
+    """Return operational telemetry about the current in-memory SOP index."""
     return {
-        "total_events": len(records),
-        "by_feeder": by_feeder,
-        "by_zone": by_zone,
-        "by_relay": by_relay,
-        "by_status": by_status,
+        "indexed": len(STORE.items) > 0,
+        "total_chunks": len(STORE.items),
+        "vector_search_active": STORE.has_vectors,
+        "embedding_model": STORE.embedding_model if STORE.has_vectors else None,
+        "embedding_dim": EMBEDDING_DIM if STORE.has_vectors else 0,
+        "source_file": os.path.basename(STORE.source_path) if STORE.source_path else None,
+        "status_note": STORE.status_note,
     }
 
 
-# Format validated ShiftHandoverReport JSON into clean Markdown for Streamlit
-def _format_report_markdown(report: ShiftHandoverReport, model_used: str) -> str:
-    feeders_md = "\n".join(f"- {item}" for item in report.critical_feeders) or "- None"
-    relays_md = "\n".join(f"- {item}" for item in report.relay_operation_review) or "- None"
-    causes_md = "\n".join(f"- {item}" for item in report.probable_root_causes) or "- None"
-    actions_md = "\n".join(f"- [ ] {item}" for item in report.action_checklist) or "- [ ] No immediate actions"
+def retrieve_relevant_chunks(
+    question: str,
+    sop_path: str,
+    top_k: int = 3,
+    ansi_code: Optional[str] = None,
+    api_key: Optional[str] = None,
+) -> tuple[list[dict], str]:
+    """
+    Rank SOP chunks using hybrid scoring:
+    - Primary: Gemini cosine similarity (`RETRIEVAL_QUERY` vs `RETRIEVAL_DOCUMENT`)
+    - Boost 1: Exact ANSI protection code match (e.g., 87T, 21, 50BF, 79)
+    - Boost 2: Domain keyword overlap for rare technical acronyms (DGA, SFRA, PTW)
+    """
+    key = api_key or os.getenv("GEMINI_API_KEY")
+    ensure_index_ready(sop_path=sop_path, api_key=key)
 
-    return (
-        f"### Shift Severity: {report.shift_severity.upper()}\n\n"
-        f"#### 1. Executive Shift Summary\n"
-        f"{report.executive_summary}\n\n"
-        f"#### 2. Critical Feeders & Equipment Requiring Attention\n"
-        f"{feeders_md}\n\n"
-        f"#### 3. Protection & Relay Operation Review\n"
-        f"{relays_md}\n\n"
-        f"#### 4. Probable Root Causes & Fault Patterns\n"
-        f"{causes_md}\n\n"
-        f"#### 5. Incoming Shift Inspection Checklist\n"
-        f"{actions_md}\n\n"
-        f"---\n"
-        f"Generated with structured Pydantic schema via {model_used}."
+    query_tokens = _tokenize(question)
+    detected_ansi = set(extract_ansi_codes(question))
+    if ansi_code:
+        detected_ansi.add(ansi_code.strip().upper())
+
+    query_vec: list[float] = []
+    retrieval_mode = "lexical_fallback"
+
+    if STORE.has_vectors and key:
+        try:
+            query_vec = _embed_texts(
+                api_key=key,
+                texts=[question],
+                task_type="RETRIEVAL_QUERY",
+            )[0]
+            retrieval_mode = "hybrid_vector"
+        except Exception:
+            retrieval_mode = "lexical_fallback"
+
+    scored_results: list[dict] = []
+    for item in STORE.items:
+        chunk = item.chunk
+
+        # Optional hard filter when user explicitly provides ?ansi_code=87T
+        if ansi_code and ansi_code.strip().upper() not in chunk.ansi_codes:
+            continue
+
+        vec_score = (
+            _cosine_similarity(query_vec, item.embedding)
+            if (query_vec and item.embedding)
+            else 0.0
+        )
+
+        # Lexical overlap ratio in [0.0, 1.0]
+        if query_tokens:
+            overlap = len(query_tokens.intersection(item.token_set))
+            lexical_score = overlap / len(query_tokens)
+        else:
+            lexical_score = 0.0
+
+        # Exact ANSI relay code bonus (+0.18 max)
+        ansi_overlap = detected_ansi.intersection(set(chunk.ansi_codes))
+        ansi_bonus = 0.18 if ansi_overlap else 0.0
+
+        if retrieval_mode == "hybrid_vector":
+            combined_score = (0.78 * vec_score) + (0.22 * lexical_score) + ansi_bonus
+        else:
+            combined_score = (0.75 * lexical_score) + (ansi_bonus * 1.4)
+
+        scored_results.append(
+            {
+                "chunk_id": chunk.chunk_id,
+                "section_id": chunk.section_id,
+                "section_title": chunk.section_title,
+                "category": chunk.category,
+                "ansi_codes": chunk.ansi_codes,
+                "voltage_levels": chunk.voltage_levels,
+                "score": round(combined_score, 4),
+                "vector_score": round(vec_score, 4),
+                "lexical_score": round(lexical_score, 4),
+                "content": chunk.content,
+            }
+        )
+
+    scored_results.sort(key=lambda row: row["score"], reverse=True)
+    safe_k = max(1, min(top_k, 8))
+    return scored_results[:safe_k], retrieval_mode
+
+
+def _generate_grounded_answer(
+    api_key: str,
+    question: str,
+    retrieved_chunks: list[dict],
+    retries_per_model: int = 2,
+) -> tuple[SOPAnswerResponse, str]:
+    """Generate a strictly grounded answer citing only the retrieved SOP excerpts."""
+    context_blocks = []
+    for idx, ch in enumerate(retrieved_chunks, start=1):
+        context_blocks.append(
+            f"--- SOURCE {idx} [{ch['section_id']} | {ch['chunk_id']}] "
+            f"(Score: {ch['score']}) ---\n{ch['content']}"
+        )
+    context_text = "\n\n".join(context_blocks)
+
+    prompt = (
+        "You are a 400kV/220kV EHV Substation Protection & Control SOP Assistant.\n"
+        "Answer the engineer's question STRICTLY using ONLY the SOP excerpts below.\n\n"
+        "MANDATORY GROUNDING RULES:\n"
+        "1. Every factual or procedural statement MUST include an inline citation "
+        "in brackets matching the source section ID, e.g., [SOP-3.1] or [SOP-2.2].\n"
+        "2. If the provided SOP excerpts do NOT contain enough information to answer "
+        "the question safely, set grounded=false and explicitly state that the procedure "
+        "is not covered in the bundled SOP manual—NEVER invent relay settings, pickup "
+        "values, or energizing permissions.\n"
+        "3. Populate cited_sections with the unique SOP IDs you actually relied on "
+        "(e.g., ['SOP-3.1']).\n"
+        "4. If any excerpt mentions a CRITICAL no-charging rule, PTW/LOTO requirement, "
+        "or SLDC clearance requirement, summarize it concisely in safety_warning.\n\n"
+        f"SOP EXCERPTS:\n{context_text}\n\n"
+        f"ENGINEER QUESTION:\n{question}"
     )
 
-
-# Call Gemini with Structured JSON Output, retry on 503/429, and model fallback
-def _generate_structured_report_with_fallback( api_key: str, prompt: str, retries_per_model: int = 2, ) -> tuple[ShiftHandoverReport, str]:
     client = genai.Client(api_key=api_key)
-    last_error = None
-
     config = types.GenerateContentConfig(
         response_mime_type="application/json",
-        response_schema=ShiftHandoverReport,
-        temperature=0.2,
+        response_schema=SOPAnswerResponse,
+        temperature=0.1,
     )
 
-    for model_name in GEMINI_MODEL_FALLBACKS:
+    last_error = None
+    for model_name in GENERATION_FALLBACKS:
         for attempt in range(1, retries_per_model + 1):
             try:
                 response = client.models.generate_content(
@@ -214,248 +344,99 @@ def _generate_structured_report_with_fallback( api_key: str, prompt: str, retrie
                 )
                 if not response.text:
                     raise RuntimeError("Empty JSON response returned by Gemini.")
-                structured_report = ShiftHandoverReport.model_validate_json(response.text)
-                return structured_report, model_name
+                parsed = SOPAnswerResponse.model_validate_json(response.text)
+                return parsed, model_name
             except Exception as exc:
                 last_error = exc
-                err_msg = str(exc).upper()
+                err_upper = str(exc).upper()
                 is_transient = any(
-                    code in err_msg
+                    code in err_upper
                     for code in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "OVERLOADED", "TIMEOUT")
                 )
                 if not is_transient:
                     raise
+                time.sleep(1.5 * attempt)
 
-                wait_seconds = 1.5 * attempt
-                print(
-                    f"[gemini-retry] {model_name} attempt {attempt}/{retries_per_model} "
-                    f"hit transient error; retrying in {wait_seconds}s..."
-                )
-                time.sleep(wait_seconds)
-
-    raise RuntimeError(f"All Gemini models failed after retries: {last_error}")
+    raise RuntimeError(f"All Gemini models failed for RAG generation: {last_error}")
 
 
-# Health check endpoint
-@app.get("/")
-def health_check():
-    return {"system": "Grid Fault API", "database": "SQLite", "status": "Online"}
+def answer_sop_query(
+    question: str,
+    sop_path: str,
+    top_k: int = 3,
+    ansi_code: Optional[str] = None,
+    api_key: Optional[str] = None,
+) -> dict:
+    """
+    End-to-end Day 4 RAG pipeline:
+    1. Hybrid retrieve top-K SOP chunks.
+    2. Enforce minimum relevance gate (blocks out-of-domain queries cleanly).
+    3. Synthesize strictly cited answer with Gemini + Pydantic schema.
+    4. Return answer, citations, retrieved evidence, and latency telemetry.
+    """
+    started_at = time.perf_counter()
+    clean_question = question.strip()
+    if not clean_question:
+        raise ValueError("Question cannot be empty.")
 
+    key = api_key or os.getenv("GEMINI_API_KEY")
+    if not key:
+        raise RuntimeError("GEMINI_API_KEY is not configured in Render Environment Variables.")
 
-# Retrieve all logged fault events, optionally filtered by protection zone
-@app.get("/faults")
-def get_all_faults(zone: Optional[str] = None, db: Session = Depends(get_db)):
-    query = db.query(FaultRecord)
-    if zone:
-        query = query.filter(FaultRecord.fault_zone == zone)
-    records = query.all()
-    return {"total_events": len(records), "events": records}
-
-
-# Log a single fault event into the SQLite database
-@app.post("/faults")
-def log_new_fault(event: FaultEvent, db: Session = Depends(get_db)):
-    db_record = FaultRecord(**event.model_dump())
-    db.add(db_record)
-    db.commit()
-    db.refresh(db_record)
-    return {"message": "Fault saved to database", "event": db_record}
-
-
-# Bulk ingest 400kV substation tripping logs from an uploaded CSV file
-@app.post("/faults/upload-csv")
-async def upload_faults_csv(file: UploadFile = File(...), db: Session = Depends(get_db)):
-    if not file.filename or not file.filename.lower().endswith(".csv"):
-        raise HTTPException(status_code=400, detail="Only .csv files are supported.")
-
-    try:
-        contents = await file.read()
-        df = pd.read_csv(io.BytesIO(contents))
-
-        # Normalize CSV column headers to match snake_case schema attributes
-        df.columns = [str(col).strip().lower().replace(" ", "_") for col in df.columns]
-
-        # Match CSV columns against FaultEvent schema fields
-        valid_columns = set(FaultEvent.model_fields.keys())
-
-        inserted_count = 0
-        for _, row in df.iterrows():
-            record_data = {}
-            for col_name, value in row.items():
-                if col_name in valid_columns and pd.notna(value):
-                    record_data[col_name] = value.item() if hasattr(value, "item") else value
-
-            if record_data:
-                db.add(FaultRecord(**record_data))
-                inserted_count += 1
-
-        db.commit()
-        return {
-            "message": f"Successfully uploaded {inserted_count} fault records.",
-            "records_added": inserted_count,
-        }
-
-    except Exception as exc:
-        db.rollback()
-        raise HTTPException(status_code=500, detail=f"CSV processing error: {str(exc)}")
-
-
-# Return aggregated tripping metrics for Streamlit analytics bar charts
-@app.get("/faults/summary")
-def get_faults_summary(db: Session = Depends(get_db)):
-    records = db.query(FaultRecord).all()
-    return _build_fault_breakdown(records)
-
-
-# Generate a Structured AI Shift Handover & Root-Cause Analysis report using Gemini
-@app.get("/faults/ai-report")
-@app.post("/faults/ai-report")
-@app.get("/faults/report")
-@app.post("/faults/report")
-@app.post("/faults/summary")
-def generate_shift_handover_report(db: Session = Depends(get_db)):
-    records = db.query(FaultRecord).all()
-    breakdown = _build_fault_breakdown(records)
-
-    if not records:
-        empty_msg = "No fault events found in the database. Upload a tripping log CSV first."
-        return {
-            "shift_handover_report": empty_msg,
-            "structured_report": None,
-            "summary": empty_msg,
-            "report": empty_msg,
-            "model_used": None,
-            **breakdown,
-        }
-
-    field_names = list(FaultEvent.model_fields.keys())
-    event_lines = []
-    for rec in records:
-        row_dict = {name: getattr(rec, name, None) for name in field_names}
-        event_lines.append(str(row_dict))
-
-    prompt = (
-        "You are a Senior 400kV EHV Substation Protection & Control Engineer preparing "
-        "an official Shift Handover & Root-Cause Analysis Report for the incoming shift engineer.\n\n"
-        "Analyze the following recorded substation tripping and protection events:\n"
-        + "\n".join(event_lines)
-        + "\n\nFill every field of the JSON schema accurately:\n"
-        "- shift_severity: One of CRITICAL, HIGH, MODERATE, or LOW (rate CRITICAL if 87T Differential or repeated feeder lockouts occurred).\n"
-        "- executive_summary: Concise 2-3 sentence summary of total trippings, affected 400kV/220kV feeders, and grid impact.\n"
-        "- critical_feeders: List of highest-priority feeders or transformers needing immediate attention.\n"
-        "- relay_operation_review: Bullet points reviewing Distance (21) Zone-1/2, Differential (87T), Overcurrent (50/51), and Auto-Reclose status.\n"
-        "- probable_root_causes: Specific technical root causes and recurrent fault patterns.\n"
-        "- action_checklist: Concrete switchyard inspection and relay-testing steps for the incoming shift."
+    retrieved, retrieval_mode = retrieve_relevant_chunks(
+        question=clean_question,
+        sop_path=sop_path,
+        top_k=top_k,
+        ansi_code=ansi_code,
+        api_key=key,
     )
 
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        raise HTTPException(
-            status_code=500,
-            detail="GEMINI_API_KEY is not configured in Render Environment Variables.",
-        )
-
-    try:
-        structured_report, model_used = _generate_structured_report_with_fallback(
-            api_key=api_key,
-            prompt=prompt,
-        )
-        markdown_text = _format_report_markdown(structured_report, model_used)
+    # Hard guard when filter yields zero chunks or similarity is clearly unrelated
+    top_score = retrieved[0]["score"] if retrieved else 0.0
+    min_threshold = 0.32 if retrieval_mode == "hybrid_vector" else 0.08
+    if not retrieved or top_score < min_threshold:
+        elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 1)
         return {
-            "shift_handover_report": markdown_text,
-            "structured_report": structured_report.model_dump(),
-            "summary": markdown_text,
-            "report": markdown_text,
-            "model_used": model_used,
-            **breakdown,
+            "question": clean_question,
+            "grounded": False,
+            "answer": (
+                "No relevant procedure was found in the bundled 400kV/220kV Substation SOP "
+                "Manual for this query. Please consult the OEM relay manual or P&T division."
+            ),
+            "cited_sections": [],
+            "safety_warning": "Do not proceed with EHV switching or relay changes without verified SOP clearance.",
+            "retrieval_mode": retrieval_mode,
+            "model_used": None,
+            "latency_ms": elapsed_ms,
+            "sources": retrieved,
         }
 
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"Gemini generation failed after retries: {str(exc)}")
+    rag_answer, model_used = _generate_grounded_answer(
+        api_key=key,
+        question=clean_question,
+        retrieved_chunks=retrieved,
+    )
 
-
-# Inspect section-aware chunks generated from the bundled 400kV SOP manual (Day 3 RAG)
-@app.get("/sop/chunks")
-def get_sop_chunks( ansi_code: Optional[str] = None, max_chars: int = 950, overlap_chars: int = 160, ):
-    try:
-        sop_path = os.path.join(BASE_DIR, "substation_sop.md")
-        if not os.path.exists(sop_path):
-            raise HTTPException(
-                status_code=404,
-                detail=f"substation_sop.md not found at {sop_path}.",
-            )
-
-        safe_max_chars = max(250, min(max_chars, 3000))
-        safe_overlap = max(0, min(overlap_chars, safe_max_chars // 2))
-        chunks = load_and_chunk_document(
-            sop_path,
-            max_chars=safe_max_chars,
-            overlap_chars=safe_overlap,
-        )
-
-        if ansi_code:
-            target = ansi_code.strip().upper()
-            chunks = [c for c in chunks if target in c.ansi_codes]
-
-        return {
-            "source_file": "substation_sop.md",
-            "chunk_config": {"max_chars": safe_max_chars, "overlap_chars": safe_overlap},
-            "filter_ansi_code": ansi_code,
-            "total_chunks": len(chunks),
-            "chunks": [chunk.to_dict() for chunk in chunks],
-        }
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"SOP chunking failed: {str(exc)}")
-
-
-# Preview chunking on any uploaded .md, .txt, or .pdf relay manual without overwriting storage
-@app.post("/sop/ingest-preview")
-async def preview_uploaded_sop_chunks( file: UploadFile = File(...), max_chars: int = 950, overlap_chars: int = 160, ):
-    filename = file.filename or "uploaded_sop.txt"
-    ext = os.path.splitext(filename)[1].lower()
-    if ext not in (".md", ".markdown", ".txt", ".pdf"):
-        raise HTTPException(
-            status_code=400,
-            detail="Unsupported file type. Upload a .md, .txt, or .pdf manual.",
-        )
-
-    tmp_path = None
-    try:
-        safe_max_chars = max(250, min(max_chars, 3000))
-        safe_overlap = max(0, min(overlap_chars, safe_max_chars // 2))
-
-        contents = await file.read()
-        with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp_file:
-            tmp_file.write(contents)
-            tmp_path = tmp_file.name
-
-        chunks = load_and_chunk_document(
-            tmp_path,
-            max_chars=safe_max_chars,
-            overlap_chars=safe_overlap,
-            source_label=filename,
-        )
-        return {
-            "source_file": filename,
-            "chunk_config": {"max_chars": safe_max_chars, "overlap_chars": safe_overlap},
-            "total_chunks": len(chunks),
-            "chunks": [chunk.to_dict() for chunk in chunks],
-        }
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Document ingestion error: {str(exc)}")
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            os.remove(tmp_path)
-
-
-# Delete a single fault record by database ID (kept at bottom after static /faults/* paths)
-@app.delete("/faults/{fault_id}")
-def delete_fault(fault_id: int, db: Session = Depends(get_db)):
-    record = db.query(FaultRecord).filter(FaultRecord.id == fault_id).first()
-    if not record:
-        raise HTTPException(status_code=404, detail="Fault record not found")
-    db.delete(record)
-    db.commit()
-    return {"message": f"Fault ID {fault_id} deleted"}
+    elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 1)
+    return {
+        "question": clean_question,
+        "grounded": rag_answer.grounded,
+        "answer": rag_answer.answer,
+        "cited_sections": rag_answer.cited_sections,
+        "safety_warning": rag_answer.safety_warning,
+        "retrieval_mode": retrieval_mode,
+        "model_used": model_used,
+        "latency_ms": elapsed_ms,
+        "sources": [
+            {
+                "chunk_id": item["chunk_id"],
+                "section_id": item["section_id"],
+                "section_title": item["section_title"],
+                "ansi_codes": item["ansi_codes"],
+                "score": item["score"],
+                "vector_score": item["vector_score"],
+                "excerpt": item["content"][:280] + ("..." if len(item["content"]) > 280 else ""),
+            }
+            for item in retrieved
+        ],
+    }
